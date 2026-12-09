@@ -31,6 +31,8 @@ uses
   uFileLock in 'uFileLock.pas',
   uFileOpProgressForm in 'uFileOpProgressForm.pas',
   uConflictDialog in 'uConflictDialog.pas',
+  uMapDriveDialog in 'uMapDriveDialog.pas',
+  uBinConfirmDialog in 'uBinConfirmDialog.pas',
   uFilePreview in 'uFilePreview.pas',
   uFontConvert in 'uFontConvert.pas',
   uQuickViewForm in 'uQuickViewForm.pas',

@@ -11,7 +11,7 @@ uses
   System.SysUtils, System.Classes, System.Types, System.UITypes, System.Math ,
   System.Generics.Collections, System.IOUtils,
   FMX.Types, FMX.Controls, FMX.Layouts, FMX.Objects, FMX.Graphics, FMX.Effects,
-  FMX.StdCtrls, FMX.Platform, FMX.Dialogs, FMX.Forms,
+  FMX.Platform, FMX.Dialogs, FMX.Forms,
   uAppSettings, uThemeManager, uFluentChrome, uFilePanel, uFileOps, UCoreEngine;
 
 const
@@ -102,7 +102,10 @@ type
     procedure TileMouseLeave(Sender: TObject);
     procedure MenuChangeClick(Sender: TObject);
     procedure MenuChangePictureClick(Sender: TObject);
+    procedure MenuMarkClick(Sender: TObject);
     procedure MenuResetPictureClick(Sender: TObject);
+    procedure CommitFolderMark(ATile: TFmxObject; ABmp: FMX.Graphics.TBitmap;
+      const ALetters: string; AColor: TAlphaColor; ALight, ABold, AShadow, ALock: Boolean);
     procedure MenuGoToClick(Sender: TObject);
     procedure MenuRemoveClick(Sender: TObject);
     procedure MenuEmptyBinClick(Sender: TObject);
@@ -145,7 +148,7 @@ type
     function TryLoadCachedIcon(ATile: TFmxObject): Boolean;
     procedure SetCustomPicture(ATile: TFmxObject; const AFile: string);
     procedure ApplyIconResult(AToken: Integer; const ACache: string; ABroken: Boolean;
-      const APixels: TBytes; AW, AH: Integer; ARemote: Boolean);
+      const APixels: TBytes; AW, AH: Integer; ARemote: Boolean; AWantMark: Boolean);
     function IsPicturePath(const APath: string): Boolean;
     procedure ForgetIconFile(const AName: string);
     function IndexOfPath(const APath: string): Integer;
@@ -187,9 +190,9 @@ implementation
 
 {$IFDEF MSWINDOWS}
 uses
-  Winapi.Windows, Winapi.ShellAPI, Winapi.ShlObj, Winapi.ActiveX,
+  Winapi.Windows, Winapi.ShellAPI, Winapi.ShlObj, Winapi.ActiveX, Winapi.CommDlg,
   FMX.Platform.Win, System.SyncObjs, System.Hash, uFileModel, uThumbCache,
-  uLang, uLangBind;
+  uLang, uLangBind, uFluentEdit;
 {$ELSE}
 uses
   System.SyncObjs, System.Hash, uFileModel, uThumbCache, uLang, uLangBind;
@@ -281,6 +284,7 @@ type
     Kind: TDockKind;
     CacheName: string;
     Broken: Boolean;
+    WantMark: Boolean;
     Pixels: TBytes;
     W, H: Integer;
     Remote: Boolean;
@@ -292,10 +296,32 @@ var
 
 function KindFromName(const APath: string): TDockKind;
 var
-  Ext: string;
+  Ext, Root: string;
+  Local: Boolean;
+  DT: Cardinal;
 begin
   if SameText(APath, DOCK_SEP_TOKEN) then
     Exit(dkSeparator);
+  { .grok и .gemini — папки. ExtractFileExt видит точку и считает их файлом. }
+  Local := True;
+  if (Length(APath) >= 2) and (APath[1] = '\') and (APath[2] = '\') then
+    Local := False
+  else
+  begin
+    Root := ExtractFileDrive(APath);
+    if Root <> '' then
+    begin
+      if Root[Length(Root)] <> '\' then
+        Root := Root + '\';
+      {$IFDEF MSWINDOWS}
+      DT := GetDriveType(PChar(Root));
+      if DT = DRIVE_REMOTE then
+        Local := False;
+      {$ENDIF}
+    end;
+  end;
+  if Local and TDirectory.Exists(APath) then
+    Exit(dkFolder);
   Ext := LowerCase(ExtractFileExt(APath));
   if (Ext = '') or APath.EndsWith('\') or APath.EndsWith('/') then
     Exit(dkFolder);
@@ -450,6 +476,761 @@ begin
       end;
   finally
     Bmp.Unmap(Data);
+  end;
+end;
+
+type
+  TFolderMark = record
+    Letters: string;
+    Color: TAlphaColor;
+    Light: Boolean;
+    Bold: Boolean;
+    Shadow: Boolean;
+  end;
+
+const
+  MARK_SIG: array[0..8] of Byte = (
+    Ord('V'), Ord('I'), Ord('B'), Ord('E'), Ord('M'), Ord('A'), Ord('R'), Ord('K'), Ord('1'));
+  { Бит в хвосте PNG: картинка уже с крупными тонированными буквами. }
+  MARK_LAYOUT = 8;
+
+var
+  GFolderLock: TCriticalSection;
+  GFolderPix: TBytes;
+  GFolderW: Integer;
+  GFolderH: Integer;
+  GFolderOk: Boolean;
+
+function RgbColor(R, G, B: Byte): TAlphaColor;
+var
+  C: TAlphaColorRec;
+begin
+  C.R := R;
+  C.G := G;
+  C.B := B;
+  C.A := 255;
+  Result := C.Color;
+end;
+
+function ColorLuma(AColor: TAlphaColor): Integer;
+var
+  C: TAlphaColorRec;
+begin
+  C.Color := AColor;
+  Result := Round(0.299 * C.R + 0.587 * C.G + 0.114 * C.B);
+end;
+
+function LimitScalars(const S: string; AMax: Integer): string;
+var
+  I, N: Integer;
+begin
+  Result := '';
+  I := 1;
+  N := 0;
+  while (I <= Length(S)) and (N < AMax) do
+  begin
+    if (I < Length(S)) and (Ord(S[I]) >= $D800) and (Ord(S[I]) <= $DBFF) and
+       (Ord(S[I + 1]) >= $DC00) and (Ord(S[I + 1]) <= $DFFF) then
+    begin
+      Result := Result + S[I] + S[I + 1];
+      Inc(I, 2);
+    end
+    else
+    begin
+      Result := Result + S[I];
+      Inc(I);
+    end;
+    Inc(N);
+  end;
+end;
+
+function FirstScalar(const S: string): string;
+begin
+  Result := LimitScalars(S, 1);
+end;
+
+function ScalarCount(const S: string): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  I := 1;
+  while I <= Length(S) do
+  begin
+    if (I < Length(S)) and (Ord(S[I]) >= $D800) and (Ord(S[I]) <= $DBFF) and
+       (Ord(S[I + 1]) >= $DC00) and (Ord(S[I + 1]) <= $DFFF) then
+      Inc(I, 2)
+    else
+      Inc(I);
+    Inc(Result);
+  end;
+end;
+
+function FolderMarkLetters(const AName: string): string;
+var
+  Words: TArray<string>;
+  I, N: Integer;
+  Word, Cur: string;
+begin
+  SetLength(Words, 0);
+  Cur := '';
+  for I := 1 to Length(AName) + 1 do
+  begin
+    if (I > Length(AName)) or (Ord(AName[I]) <= 32) then
+    begin
+      Word := Trim(Cur);
+      Cur := '';
+      if Word <> '' then
+      begin
+        N := Length(Words);
+        SetLength(Words, N + 1);
+        Words[N] := Word;
+      end;
+    end
+    else
+      Cur := Cur + AName[I];
+  end;
+  if Length(Words) >= 3 then
+    Result := FirstScalar(Words[0]) + FirstScalar(Words[1]) + FirstScalar(Words[2])
+  else if Length(Words) = 2 then
+    Result := FirstScalar(Words[0]) + FirstScalar(Words[1])
+  else if Length(Words) = 1 then
+    Result := LimitScalars(Words[0], 3)
+  else
+    Result := LimitScalars(Trim(AName), 3);
+end;
+
+function MarkPalette: TArray<TAlphaColor>;
+begin
+  Result := TArray<TAlphaColor>.Create(
+    RgbColor($14, $8A, $3E),
+    RgbColor($6A, $1B, $9A),
+    RgbColor($E6, $5C, $00),
+    RgbColor($8D, $6E, $63),
+    RgbColor($C2, $18, $5B),
+    RgbColor($4F, $C3, $F7),
+    RgbColor($15, $65, $C0),
+    RgbColor($F9, $A8, $25),
+    RgbColor($00, $89, $7B),
+    RgbColor($C6, $28, $28),
+    RgbColor($39, $49, $AB),
+    RgbColor($7C, $B3, $42),
+    RgbColor($AD, $14, $57),
+    RgbColor($00, $96, $88),
+    RgbColor($EF, $6C, $00),
+    RgbColor($5C, $6B, $C0),
+    RgbColor($F4, $C4, $30),
+    RgbColor($2E, $7D, $32),
+    RgbColor($45, $5A, $64),
+    RgbColor($6D, $4C, $41));
+end;
+
+function NameColor(const AName: string): TAlphaColor;
+var
+  Pal: TArray<TAlphaColor>;
+  H: Cardinal;
+  I: Integer;
+  S: string;
+begin
+  Pal := MarkPalette;
+  S := AnsiLowerCase(AName);
+  H := 2166136261;
+  for I := 1 to Length(S) do
+    H := (H xor Ord(S[I])) * 16777619;
+  Result := Pal[H mod Cardinal(Length(Pal))];
+end;
+
+function AutoFolderMark(const AName: string): TFolderMark;
+begin
+  Result.Letters := FolderMarkLetters(AName);
+  Result.Color := NameColor(AName);
+  Result.Light := ColorLuma(Result.Color) < 165;
+  Result.Bold := True;
+  Result.Shadow := True;
+end;
+
+function GenericFolderPixels(out APix: TBytes; out AW, AH: Integer): Boolean;
+begin
+  GFolderLock.Enter;
+  try
+    if not GFolderOk then
+      GFolderOk := GetTypeIconRaw('#dir', True, GFolderPix, GFolderW, GFolderH, 256) and
+        (GFolderW >= 16) and (GFolderH >= 16);
+    Result := GFolderOk;
+    if Result then
+    begin
+      APix := Copy(GFolderPix, 0, Length(GFolderPix));
+      AW := GFolderW;
+      AH := GFolderH;
+    end
+    else
+    begin
+      SetLength(APix, 0);
+      AW := 0;
+      AH := 0;
+    end;
+  finally
+    GFolderLock.Leave;
+  end;
+end;
+
+function FolderHasOwnIcon(const APath: string): Boolean;
+var
+  IniPath, Line, Sec: string;
+  SL: TStringList;
+  I, N: Integer;
+  InShell: Boolean;
+  FS: TFileStream;
+  Bom: array[0..2] of Byte;
+  Enc: TEncoding;
+begin
+  Result := False;
+  if APath = '' then
+    Exit;
+  IniPath := System.IOUtils.TPath.Combine(ExcludeTrailingPathDelimiter(APath), 'desktop.ini');
+  if not TFile.Exists(IniPath) then
+    Exit;
+  SL := TStringList.Create;
+  FS := nil;
+  try
+    try
+      FS := TFileStream.Create(IniPath, fmOpenRead or fmShareDenyNone);
+      N := FS.Read(Bom, 3);
+      FS.Position := 0;
+      if (N >= 2) and (Bom[0] = $FF) and (Bom[1] = $FE) then
+        Enc := TEncoding.Unicode
+      else if (N >= 2) and (Bom[0] = $FE) and (Bom[1] = $FF) then
+        Enc := TEncoding.BigEndianUnicode
+      else
+        Enc := TEncoding.UTF8;
+      SL.LoadFromStream(FS, Enc);
+    except
+      Exit;
+    end;
+    InShell := False;
+    for I := 0 to SL.Count - 1 do
+    begin
+      Line := Trim(SL[I]);
+      if Line = '' then
+        Continue;
+      if (Line[1] = '[') and (Line[Length(Line)] = ']') then
+      begin
+        Sec := LowerCase(Copy(Line, 2, Length(Line) - 2));
+        InShell := Sec = '.shellclassinfo';
+        Continue;
+      end;
+      if not InShell then
+        Continue;
+      if SameText(Copy(Line, 1, 13), 'IconResource=') and (Trim(Copy(Line, 14, MaxInt)) <> '') then
+        Exit(True);
+      if SameText(Copy(Line, 1, 9), 'IconFile=') and (Trim(Copy(Line, 10, MaxInt)) <> '') then
+        Exit(True);
+    end;
+  finally
+    FS.Free;
+    SL.Free;
+  end;
+end;
+
+var
+  GPlainFolderIcon: Integer = -1;
+
+function PlainFolderIconIndex: Integer;
+var
+  SFI: TSHFileInfo;
+begin
+  if GPlainFolderIcon >= 0 then
+    Exit(GPlainFolderIcon);
+  GPlainFolderIcon := 0;
+  FillChar(SFI, SizeOf(SFI), 0);
+  {$IFDEF MSWINDOWS}
+  if SHGetFileInfo('folder', FILE_ATTRIBUTE_DIRECTORY, SFI, SizeOf(SFI),
+       SHGFI_SYSICONINDEX or SHGFI_USEFILEATTRIBUTES) <> 0 then
+    GPlainFolderIcon := SFI.iIcon;
+  {$ENDIF}
+  Result := GPlainFolderIcon;
+end;
+
+function ShellFolderUsesPlainIcon(const APath: string): Boolean;
+var
+  SFI: TSHFileInfo;
+begin
+  Result := True;
+  if APath = '' then
+    Exit;
+  {$IFDEF MSWINDOWS}
+  FillChar(SFI, SizeOf(SFI), 0);
+  if SHGetFileInfo(PChar(APath), 0, SFI, SizeOf(SFI), SHGFI_SYSICONINDEX) = 0 then
+    Exit;
+  Result := SFI.iIcon = PlainFolderIconIndex;
+  {$ENDIF}
+end;
+
+function FolderWantsMark(const APath: string): Boolean;
+begin
+  Result := (APath <> '') and (not IsRecycleBinPath(APath)) and
+    (not IsDockRemotePath(APath)) and (not FolderHasOwnIcon(APath)) and
+    ShellFolderUsesPlainIcon(APath);
+end;
+
+function PlainDockFolder(ATile: TDockTile): Boolean;
+begin
+  Result := (ATile <> nil) and (not ATile.IsSep) and (ATile.Kind = dkFolder) and
+    (not IsRecycleBinPath(ATile.ItemPath)) and
+    ((ATile.IconFile = '') or SameText(ATile.IconFile, DockCacheName(ATile.ItemPath)));
+end;
+
+procedure WriteMarkTrailer(const AFile: string; const AMark: TFolderMark);
+var
+  FS: TFileStream;
+  Bytes: TBytes;
+  Flags: Byte;
+  Len: Word;
+begin
+  Bytes := TEncoding.UTF8.GetBytes(AMark.Letters);
+  if Length(Bytes) > 24 then
+    SetLength(Bytes, 24);
+  Flags := 0;
+  if AMark.Light then
+    Flags := Flags or 1;
+  if AMark.Bold then
+    Flags := Flags or 2;
+  if AMark.Shadow then
+    Flags := Flags or 4;
+  Flags := Flags or MARK_LAYOUT;
+  Len := Word(Length(Bytes));
+  FS := TFileStream.Create(AFile, fmOpenReadWrite or fmShareDenyNone);
+  try
+    FS.Position := FS.Size;
+    FS.WriteBuffer(MARK_SIG, SizeOf(MARK_SIG));
+    FS.WriteBuffer(Flags, 1);
+    FS.WriteBuffer(Len, 2);
+    if Len > 0 then
+      FS.WriteBuffer(Bytes[0], Len);
+    FS.WriteBuffer(AMark.Color, SizeOf(AMark.Color));
+  finally
+    FS.Free;
+  end;
+end;
+
+function ReadMarkTrailer(const AFile: string; out AMark: TFolderMark;
+  out AFlags: Byte): Boolean;
+var
+  FS: TFileStream;
+  Buf: TBytes;
+  N, I, Sig, Len: Integer;
+  Flags: Byte;
+begin
+  Result := False;
+  AFlags := 0;
+  AMark := AutoFolderMark('');
+  if not TFile.Exists(AFile) then
+    Exit;
+  FS := TFileStream.Create(AFile, fmOpenRead or fmShareDenyNone);
+  try
+    N := FS.Size;
+    if N < 16 then
+      Exit;
+    if N > 64 then
+      N := 64;
+    SetLength(Buf, N);
+    FS.Position := FS.Size - N;
+    FS.ReadBuffer(Buf[0], N);
+  finally
+    FS.Free;
+  end;
+  Sig := -1;
+  for I := 0 to N - 16 do
+    if (Buf[I] = MARK_SIG[0]) and (Buf[I + 1] = MARK_SIG[1]) and
+       (Buf[I + 2] = MARK_SIG[2]) and (Buf[I + 3] = MARK_SIG[3]) and
+       (Buf[I + 4] = MARK_SIG[4]) and (Buf[I + 5] = MARK_SIG[5]) and
+       (Buf[I + 6] = MARK_SIG[6]) and (Buf[I + 7] = MARK_SIG[7]) and
+       (Buf[I + 8] = MARK_SIG[8]) then
+      Sig := I;
+  if Sig < 0 then
+    Exit;
+  if Sig + 12 > N then
+    Exit;
+  Flags := Buf[Sig + 9];
+  Len := Buf[Sig + 10] or (Buf[Sig + 11] shl 8);
+  if (Len < 0) or (Len > 24) or (Sig + 12 + Len + 4 > N) then
+    Exit;
+  if Len > 0 then
+    AMark.Letters := TEncoding.UTF8.GetString(Buf, Sig + 12, Len)
+  else
+    AMark.Letters := '';
+  Move(Buf[Sig + 12 + Len], AMark.Color, 4);
+  AMark.Light := (Flags and 1) <> 0;
+  AMark.Bold := (Flags and 2) <> 0;
+  AMark.Shadow := (Flags and 4) <> 0;
+  AFlags := Flags;
+  Result := True;
+end;
+
+function MarkFileReady(const AFile: string): Boolean;
+var
+  Mark: TFolderMark;
+  Flags: Byte;
+begin
+  Result := ReadMarkTrailer(AFile, Mark, Flags) and ((Flags and MARK_LAYOUT) <> 0);
+end;
+
+function Win10MarkPictureStale(Bmp: FMX.Graphics.TBitmap): Boolean;
+var
+  Data: TBitmapData;
+  X, Y, MaxC, MinC, LeftEdge, LetterX: Integer;
+  C: TAlphaColorRec;
+  Lum: Single;
+begin
+  { Папка ещё не у левого края, или бледные буквы всё ещё правее 3/8 ширины.
+    После сдвига на четверть ширины повторно не рисуем. }
+  Result := False;
+  if (Bmp = nil) or (Bmp.Width < 8) or (Bmp.Height < 8) then
+    Exit;
+  if not Bmp.Map(TMapAccess.Read, Data) then
+    Exit;
+  LeftEdge := -1;
+  LetterX := Bmp.Width;
+  try
+    for Y := 0 to Bmp.Height - 1 do
+      for X := 0 to Bmp.Width - 1 do
+      begin
+        C.Color := Data.GetPixel(X, Y);
+        if C.A < 40 then
+          Continue;
+        if (LeftEdge < 0) or (X < LeftEdge) then
+          LeftEdge := X;
+        MaxC := C.R;
+        if C.G > MaxC then
+          MaxC := C.G;
+        if C.B > MaxC then
+          MaxC := C.B;
+        MinC := C.R;
+        if C.G < MinC then
+          MinC := C.G;
+        if C.B < MinC then
+          MinC := C.B;
+        Lum := 0.299 * C.R + 0.587 * C.G + 0.114 * C.B;
+        if (Lum >= 165) and ((MaxC - MinC) <= 110) and (X < LetterX) then
+          LetterX := X;
+      end;
+  finally
+    Bmp.Unmap(Data);
+  end;
+  if LeftEdge > 3 then
+    Exit(True);
+  Result := (LetterX < Bmp.Width) and (LetterX > Round(Bmp.Width * 0.38));
+end;
+
+function MarkInk(AColor: TAlphaColor; ALight: Boolean): TAlphaColor;
+begin
+  { Светлый стиль — бледный оттенок папки, тёмный — густой оттенок того же тона. }
+  if ALight then
+    Result := LightenColor(AColor, 0.74)
+  else
+    Result := DarkenColor(AColor, 0.50);
+end;
+
+function MarkShade(AColor: TAlphaColor; ALight: Boolean): TAlphaColor;
+begin
+  if ALight then
+    Result := ThemeAdjustAlpha(DarkenColor(AColor, 0.55), $C0)
+  else
+    Result := ThemeAdjustAlpha(DarkenColor(AColor, 0.78), $A0);
+end;
+
+procedure RecolorFolderBody(Bmp: FMX.Graphics.TBitmap; AColor: TAlphaColor);
+var
+  Data: TBitmapData;
+  X, Y: Integer;
+  C, Tgt: TAlphaColorRec;
+  MaxC, MinC: Integer;
+  Sat, Lum, Scale: Single;
+begin
+  if (Bmp = nil) or Bmp.IsEmpty then
+    Exit;
+  Tgt.Color := AColor;
+  if not Bmp.Map(TMapAccess.ReadWrite, Data) then
+    Exit;
+  try
+    for Y := 0 to Bmp.Height - 1 do
+      for X := 0 to Bmp.Width - 1 do
+      begin
+        C.Color := Data.GetPixel(X, Y);
+        if C.A < 16 then
+          Continue;
+        MaxC := C.R;
+        if C.G > MaxC then
+          MaxC := C.G;
+        if C.B > MaxC then
+          MaxC := C.B;
+        MinC := C.R;
+        if C.G < MinC then
+          MinC := C.G;
+        if C.B < MinC then
+          MinC := C.B;
+        if MaxC < 8 then
+          Continue;
+        Sat := (MaxC - MinC) / MaxC;
+        if Sat < 0.22 then
+          Continue;
+        Lum := (0.299 * C.R + 0.587 * C.G + 0.114 * C.B) / 255;
+        Scale := Lum / 0.70;
+        if Scale < 0.18 then
+          Scale := 0.18;
+        if Scale > 1.28 then
+          Scale := 1.28;
+        C.R := EnsureRange(Round(Tgt.R * Scale), 0, 255);
+        C.G := EnsureRange(Round(Tgt.G * Scale), 0, 255);
+        C.B := EnsureRange(Round(Tgt.B * Scale), 0, 255);
+        Data.SetPixel(X, Y, C.Color);
+      end;
+  finally
+    Bmp.Unmap(Data);
+  end;
+end;
+
+procedure RenderFolderMark(ABase: FMX.Graphics.TBitmap; const AMark: TFolderMark;
+  out AOut: FMX.Graphics.TBitmap);
+var
+  Fit: FMX.Graphics.TBitmap;
+  Data, OutData: TBitmapData;
+  X, Y, DX, DY, SX, ShiftX, MaxW, BodyTop: Integer;
+  C, Sh: TAlphaColorRec;
+  ShA: Byte;
+  Shade: array[0..127, 0..127] of Byte;
+  RowL, RowR: array[0..127] of Integer;
+  L, T, R, Btm: Integer;
+  Body, Ink, Dest: TRectF;
+  Style: TFontStyles;
+  Shadow: TAlphaColor;
+  TextLeft, TextTop, TW, TH, Avail, CY: Single;
+  NFit: Integer;
+begin
+  AOut := nil;
+  FitIconIntoSquare(ABase, Fit, 128);
+  try
+    RecolorFolderBody(Fit, AMark.Color);
+    AOut := FMX.Graphics.TBitmap.Create(128, 128);
+    AOut.Clear(0);
+    FillChar(Shade, SizeOf(Shade), 0);
+    L := 128;
+    T := 128;
+    R := 0;
+    Btm := 0;
+    for Y := 0 to 127 do
+    begin
+      RowL[Y] := 127;
+      RowR[Y] := -1;
+    end;
+    if Fit.Map(TMapAccess.Read, Data) then
+    try
+      for Y := 0 to Fit.Height - 1 do
+        for X := 0 to Fit.Width - 1 do
+        begin
+          C.Color := Data.GetPixel(X, Y);
+          if C.A >= 40 then
+          begin
+            if X < L then
+              L := X;
+            if Y < T then
+              T := Y;
+            if X > R then
+              R := X;
+            if Y > Btm then
+              Btm := Y;
+            if (Y >= 0) and (Y <= 127) then
+            begin
+              if X < RowL[Y] then
+                RowL[Y] := X;
+              if X > RowR[Y] then
+                RowR[Y] := X;
+            end;
+          end;
+          if C.A < 24 then
+            Continue;
+          DX := X + 2;
+          DY := Y + 3;
+          if (DX < 0) or (DY < 0) or (DX > 127) or (DY > 127) then
+            Continue;
+          ShA := C.A div 4;
+          if ShA > Shade[DX, DY] then
+            Shade[DX, DY] := ShA;
+        end;
+    finally
+      Fit.Unmap(Data);
+    end;
+    { На 10 папка уезжает к левому краю. На 11 ShiftX = 0, картинка как была. }
+    ShiftX := 0;
+    if (WindowsVersion < 11) and (R > L) then
+      ShiftX := Max(0, L - 2);
+    if AOut.Map(TMapAccess.Write, OutData) then
+    try
+      Sh.R := 0;
+      Sh.G := 0;
+      Sh.B := 0;
+      for Y := 0 to 127 do
+        for X := 0 to 127 do
+          if Shade[X, Y] >= 8 then
+          begin
+            SX := X - ShiftX;
+            if (SX < 0) or (SX > 127) then
+              Continue;
+            Sh.A := Shade[X, Y];
+            OutData.SetPixel(SX, Y, Sh.Color);
+          end;
+    finally
+      AOut.Unmap(OutData);
+    end;
+    if AOut.Canvas.BeginScene then
+    try
+      Dest := AOut.Bounds;
+      Dest.Offset(-ShiftX, 0);
+      AOut.Canvas.DrawBitmap(Fit, Fit.Bounds, Dest, 1, True);
+      if (AMark.Letters <> '') and (R > L + 8) and (Btm > T + 8) then
+      begin
+        Body := TRectF.Create(L, T + (Btm - T) * 0.20, R + 1, Btm + 1 - (Btm - T) * 0.04);
+        AOut.Canvas.Font.Family := 'Segoe UI, Segoe UI Emoji';
+        if ScalarCount(AMark.Letters) <= 1 then
+          AOut.Canvas.Font.Size := Max(36, Body.Height * 1.04)
+        else if ScalarCount(AMark.Letters) = 2 then
+          AOut.Canvas.Font.Size := Max(32, Body.Height * 0.84)
+        else
+          AOut.Canvas.Font.Size := Max(22, Body.Height * 0.58);
+        Style := [];
+        if AMark.Bold then
+          Style := [TFontStyle.fsBold];
+        AOut.Canvas.Font.Style := Style;
+        AOut.Canvas.Fill.Kind := TBrushKind.Solid;
+        if WindowsVersion < 11 then
+        begin
+          { Буквы с четверти ширины и выше язычка, на теле. Прямоугольник шире
+            строки, чтобы FillText не обрезал глифы. }
+          BodyTop := T;
+          MaxW := 0;
+          if (T >= 0) and (T <= 127) and (Btm >= T) then
+          begin
+            for Y := T to Min(Btm, 127) do
+              if RowR[Y] >= RowL[Y] then
+                MaxW := Max(MaxW, RowR[Y] - RowL[Y]);
+            if MaxW > 8 then
+              for Y := T to Min(Btm, 127) do
+                if (RowR[Y] >= RowL[Y]) and
+                   (RowR[Y] - RowL[Y] >= MaxW * 72 div 100) then
+                begin
+                  BodyTop := Y;
+                  Break;
+                end;
+          end;
+          if BodyTop > T + 2 then
+            CY := BodyTop + (Btm - BodyTop) * 0.34
+          else
+            CY := T + (Btm - T) * 0.38;
+          TextLeft := AOut.Width * 0.25;
+          Avail := AOut.Width - 4 - TextLeft;
+          if Avail < 8 then
+            Avail := 8;
+          for NFit := 1 to 4 do
+          begin
+            TW := AOut.Canvas.TextWidth(AMark.Letters);
+            TH := AOut.Canvas.TextHeight(AMark.Letters);
+            if ((TW <= Avail) and (TH <= 120)) or
+               (AOut.Canvas.Font.Size <= 12) or (TW < 1) then
+              Break;
+            AOut.Canvas.Font.Size := Max(12, AOut.Canvas.Font.Size *
+              Min(Avail / Max(TW, 1), 120 / Max(TH, 1)) * 0.96);
+          end;
+          TW := AOut.Canvas.TextWidth(AMark.Letters);
+          TH := AOut.Canvas.TextHeight(AMark.Letters);
+          if TW < 1 then
+            TW := Avail;
+          if TH < 1 then
+            TH := 1;
+          TextTop := CY - TH * 0.5;
+          if TextTop < 1 then
+            TextTop := 1;
+          if TextTop + TH > 127 then
+            TextTop := 127 - TH;
+          if TextTop < 1 then
+            TextTop := 1;
+          Ink := TRectF.Create(TextLeft, TextTop,
+            Min(127, TextLeft + TW + 2), TextTop + TH);
+          if AMark.Shadow then
+          begin
+            Shadow := MarkShade(AMark.Color, AMark.Light);
+            AOut.Canvas.Fill.Color := Shadow;
+            Body := Ink;
+            Body.Offset(1.2, 1.2);
+            AOut.Canvas.FillText(Body, AMark.Letters, False, 1, [],
+              TTextAlign.Leading, TTextAlign.Center);
+          end;
+          AOut.Canvas.Fill.Color := MarkInk(AMark.Color, AMark.Light);
+          AOut.Canvas.FillText(Ink, AMark.Letters, False, 1, [],
+            TTextAlign.Leading, TTextAlign.Center);
+        end
+        else
+        begin
+          if AMark.Shadow then
+          begin
+            Shadow := MarkShade(AMark.Color, AMark.Light);
+            AOut.Canvas.Fill.Color := Shadow;
+            AOut.Canvas.FillText(Body, AMark.Letters, False, 1, [],
+              TTextAlign.Center, TTextAlign.Center);
+            Body.Offset(-1.2, -1.2);
+          end;
+          AOut.Canvas.Fill.Color := MarkInk(AMark.Color, AMark.Light);
+          AOut.Canvas.FillText(Body, AMark.Letters, False, 1, [],
+            TTextAlign.Center, TTextAlign.Center);
+        end;
+      end;
+    finally
+      AOut.Canvas.EndScene;
+    end;
+  finally
+    Fit.Free;
+  end;
+end;
+
+procedure MigrateFolderMark(ATile: TDockTile);
+var
+  Fn: string;
+  Mark: TFolderMark;
+  Flags: Byte;
+  Pix: TBytes;
+  W, H: Integer;
+  Base, OutBmp: FMX.Graphics.TBitmap;
+begin
+  if (ATile = nil) or ATile.IsSep or not ATile.IconLocked then
+    Exit;
+  if not PlainDockFolder(ATile) or IsDockRemotePath(ATile.ItemPath) or
+     FolderHasOwnIcon(ATile.ItemPath) then
+    Exit;
+  Fn := DockCachePath(DockCacheName(ATile.ItemPath));
+  if not ReadMarkTrailer(Fn, Mark, Flags) or ((Flags and MARK_LAYOUT) <> 0) then
+    Exit;
+  if not GenericFolderPixels(Pix, W, H) then
+    Exit;
+  Base := nil;
+  OutBmp := nil;
+  RawToFmxBitmap(Pix, W, H, Base);
+  if Base = nil then
+    Exit;
+  try
+    RenderFolderMark(Base, Mark, OutBmp);
+    if OutBmp = nil then
+      Exit;
+    try
+      ForceDirectories(DockIconsDir);
+      OutBmp.SaveToFile(Fn);
+      WriteMarkTrailer(Fn, Mark);
+      ATile.Icon.Bitmap.Assign(OutBmp);
+      ATile.Icon.Visible := True;
+      ATile.Fallback.Visible := False;
+    except
+    end;
+  finally
+    OutBmp.Free;
+    Base.Free;
   end;
 end;
 
@@ -831,6 +1612,8 @@ begin
     begin
       if not Tile.IsSep then
         AppendMenu(Pop, Flags, 1, PChar(L('dock.change')));
+      if (Tile.Kind = dkFolder) and not IsRecycleBinPath(Tile.ItemPath) then
+        AppendMenu(Pop, Flags, 8, PChar(L('dock.mark')));
       if not Tile.IsSep then
         AppendMenu(Pop, MF_STRING, 2, PChar(L('dock.picture')));
       if (not Tile.IsSep) and ((Tile.IconFile <> '') or Tile.IconLocked) then
@@ -859,6 +1642,7 @@ begin
     5: MenuRemoveClick(nil);
     6: MenuEmptyBinClick(nil);
     7: MenuAddBinClick(nil);
+    8: MenuMarkClick(nil);
   end;
   {$ENDIF}
 end;
@@ -1005,6 +1789,8 @@ procedure TLaunchDock.LoadItems(const APaths: TArray<string>; const AXs: TArray<
 var
   I: Integer;
   Tile: TDockTile;
+  Loaded: Boolean;
+  Fn: string;
 begin
   FUpdating := True;
   FIdleIcons := False;
@@ -1030,6 +1816,9 @@ begin
       if (I <= High(AKinds)) and (AKinds[I] >= Ord(dkFile)) and
          (AKinds[I] <= Ord(dkSeparator)) then
         Tile.Kind := TDockKind(AKinds[I]);
+      if (Tile.Kind <> dkSeparator) and not IsDockRemotePath(Tile.ItemPath) and
+         TDirectory.Exists(Tile.ItemPath) then
+        Tile.Kind := dkFolder;
       if (I <= High(ACaptions)) and (ACaptions[I] <> '') then
         Tile.Caption := ACaptions[I];
       if Tile.IsSep then
@@ -1039,12 +1828,30 @@ begin
       if (I <= High(ALocked)) then
         Tile.IconLocked := ALocked[I];
       Tile.IsBroken := False;
-      if not TryLoadCachedIcon(Tile) then
-      begin
+      Loaded := TryLoadCachedIcon(Tile);
+      if not Loaded then
         ApplyGlyph(Tile);
-        if not Tile.IconLocked then
+      if not Tile.IconLocked then
+      begin
+        Fn := DockCachePath(DockCacheName(Tile.ItemPath));
+        if PlainDockFolder(Tile) and not IsDockRemotePath(Tile.ItemPath) and
+           not FolderWantsMark(Tile.ItemPath) and
+           ((not Loaded) or MarkFileReady(Fn)) then
+          EnqueueIcon(Tile, True)
+        else if PlainDockFolder(Tile) and not IsDockRemotePath(Tile.ItemPath) and
+                FolderWantsMark(Tile.ItemPath) and not MarkFileReady(Fn) then
+          EnqueueIcon(Tile, True)
+        else if (WindowsVersion < 11) and Loaded and
+                PlainDockFolder(Tile) and (not IsDockRemotePath(Tile.ItemPath)) and
+                FolderWantsMark(Tile.ItemPath) and MarkFileReady(Fn) and
+                Win10MarkPictureStale(Tile.Icon.Bitmap) then
+          { Папка не у края или буквы всё ещё с середины. Цвет и хвост те же. }
+          EnqueueIcon(Tile, True)
+        else if not Loaded then
           EnqueueIcon(Tile, False);
-      end;
+      end
+      else
+        MigrateFolderMark(Tile);
     end;
     RelayoutTargets;
     if FAlignMode <> daFree then
@@ -1493,7 +2300,7 @@ procedure TDockIconDone.Apply;
 begin
   try
     if Assigned(Dock) then
-      Dock.ApplyIconResult(Token, CacheName, Broken, Pixels, W, H, Remote);
+      Dock.ApplyIconResult(Token, CacheName, Broken, Pixels, W, H, Remote, WantMark);
   finally
     Free;
   end;
@@ -1572,6 +2379,7 @@ begin
             Ok := True;
           Job.Broken := False;
           Job.CacheName := '';
+          Job.WantMark := False;
           if Local and not Ok then
             Job.Broken := True
           else if ExtractDockJumboRaw(Job.Path, Job.Kind = dkFolder, Pix, W, H) and
@@ -1581,11 +2389,40 @@ begin
             Job.W := W;
             Job.H := H;
             Job.CacheName := DockCacheName(Job.Path);
+            if (Job.Kind = dkFolder) and not IsRecycleBinPath(Job.Path) then
+            begin
+              if Job.Remote and not FolderHasOwnIcon(Job.Path) and
+                 GetStockIconRaw(SIID_SERVERSHARE, Pix, W, H, 256) and (W >= 16) then
+              begin
+                Job.Pixels := Pix;
+                Job.W := W;
+                Job.H := H;
+                Job.WantMark := False;
+              end
+              else if FolderWantsMark(Job.Path) and GenericFolderPixels(Pix, W, H) then
+              begin
+                Job.Pixels := Pix;
+                Job.W := W;
+                Job.H := H;
+                Job.WantMark := True;
+              end;
+            end;
           end
           else
           begin
             { Extract не дал картинку }
-            if IsRecycleBinPath(Job.Path) then
+            if (Job.Kind = dkFolder) and (not Local) and
+               not IsRecycleBinPath(Job.Path) and
+               GetStockIconRaw(SIID_SERVERSHARE, Pix, W, H, 256) and (W >= 16) then
+            begin
+              Job.Pixels := Pix;
+              Job.W := W;
+              Job.H := H;
+              Job.CacheName := DockCacheName(Job.Path);
+              Job.WantMark := False;
+              Job.Broken := False;
+            end
+            else if IsRecycleBinPath(Job.Path) then
               Job.Broken := False
             else if Local then
               Job.Broken := not Ok
@@ -1603,11 +2440,13 @@ begin
 end;
 
 procedure TLaunchDock.ApplyIconResult(AToken: Integer; const ACache: string;
-  ABroken: Boolean; const APixels: TBytes; AW, AH: Integer; ARemote: Boolean);
+  ABroken: Boolean; const APixels: TBytes; AW, AH: Integer; ARemote: Boolean;
+  AWantMark: Boolean);
 var
   Tile: TDockTile;
   Bmp, Fit: FMX.Graphics.TBitmap;
   Cache: string;
+  Mark: TFolderMark;
 begin
   TMonitor.Enter(FIconLock);
   try
@@ -1651,21 +2490,33 @@ begin
     RawToFmxBitmap(APixels, AW, AH, Bmp);
     if Assigned(Bmp) then
     try
-      FitIconIntoSquare(Bmp, Fit, 128);
+      Fit := nil;
+      if AWantMark and (Tile.Kind = dkFolder) and not IsRecycleBinPath(Tile.ItemPath) then
+      begin
+        Mark := AutoFolderMark(MakeDockCaption(Tile.ItemPath));
+        RenderFolderMark(Bmp, Mark, Fit);
+      end
+      else
+        FitIconIntoSquare(Bmp, Fit, 128);
       try
+        if Fit <> nil then
+        begin
         Tile.Icon.Bitmap.Assign(Fit);
         Tile.Icon.Visible := True;
         Tile.Fallback.Visible := False;
         { PNG пишем на UI-потоке — FMX Canvas на worker нельзя. }
         Cache := ACache;
-        if Cache = '' then
+        if (Cache = '') or AWantMark then
           Cache := DockCacheName(Tile.ItemPath);
         try
           ForceDirectories(DockIconsDir);
           Fit.SaveToFile(DockCachePath(Cache));
+          if AWantMark and (Tile.Kind = dkFolder) then
+            WriteMarkTrailer(DockCachePath(Cache), Mark);
           Tile.IconFile := Cache;
         except
           { диск полный/нет прав — иконка на экране всё равно есть }
+        end;
         end;
       finally
         Fit.Free;
@@ -2261,21 +3112,30 @@ begin
       if Assigned(FOnOpenFolder) then
         FOnOpenFolder(Self, Tile.ItemPath);
   else
-{$IFDEF MSWINDOWS}
-    Rc := ShellExecute(0, 'open', PChar(Tile.ItemPath), nil, nil, SW_SHOWNORMAL);
-    if NativeUInt(Rc) <= 32 then
+    if (not IsDockRemotePath(Tile.ItemPath)) and TDirectory.Exists(Tile.ItemPath) then
     begin
-      if (Rc = ERROR_FILE_NOT_FOUND) or (Rc = SE_ERR_FNF) or
-         (Rc = ERROR_BAD_NETPATH) or (Rc = SE_ERR_PNF) then
+      Tile.Kind := dkFolder;
+      if Assigned(FOnOpenFolder) then
+        FOnOpenFolder(Self, Tile.ItemPath);
+    end
+    else
+    begin
+{$IFDEF MSWINDOWS}
+      Rc := ShellExecute(0, 'open', PChar(Tile.ItemPath), nil, nil, SW_SHOWNORMAL);
+      if NativeUInt(Rc) <= 32 then
       begin
-        Tile.IsBroken := True;
-        Tile.ApplyVisual(FColors, FHoverTile = Tile);
+        if (Rc = ERROR_FILE_NOT_FOUND) or (Rc = SE_ERR_FNF) or
+           (Rc = ERROR_BAD_NETPATH) or (Rc = SE_ERR_PNF) then
+        begin
+          Tile.IsBroken := True;
+          Tile.ApplyVisual(FColors, FHoverTile = Tile);
+        end;
+        ShowToast(L('dock.badpath'));
       end;
-      ShowToast(L('dock.badpath'));
-    end;
 {$ELSE}
-    OpenFileWithDefaultApp(Tile.ItemPath);
+      OpenFileWithDefaultApp(Tile.ItemPath);
 {$ENDIF}
+    end;
   end;
 end;
 
@@ -2384,7 +3244,6 @@ begin
           FOnCopyToFolder(Self, Tile.ItemPath, AFiles)
         else
           CopyPathsAsync(AFiles, Tile.ItemPath, nil);
-        ShowToast(Lf('dock.copyto', [Tile.Caption]));
       end;
     dkApp:
       begin
@@ -2397,7 +3256,6 @@ begin
         for S in AFiles do
           OpenFileWithDefaultApp(S);
         {$ENDIF}
-        ShowToast(Lf('dock.opento', [Tile.Caption]));
       end;
   else
     Args := '';
@@ -2564,6 +3422,553 @@ begin
     ScheduleNotifyChanged;
   finally
     Bmp.Free;
+  end;
+end;
+
+type
+  TFolderMarkDlg = class(TForm)
+  public
+    Base: FMX.Graphics.TBitmap;
+    Colors: TThemeColors;
+    HostForm: TCommonCustomForm;
+    Preview: TImage;
+    Edit: TFluentEdit;
+    Swatches: TArray<TRectangle>;
+    LightBtn: TFluentButton;
+    DarkBtn: TFluentButton;
+    BoldBox: TFluentCheckRow;
+    ShadowBox: TFluentCheckRow;
+    Mark: TFolderMark;
+    Mute: Boolean;
+    CloseCode: TModalResult;
+    procedure Build;
+    procedure SyncStyle;
+    procedure RefreshPreview;
+    procedure SwatchClick(Sender: TObject);
+    procedure CustomClick(Sender: TObject);
+    procedure EditChange(Sender: TObject);
+    procedure EmojiClick(Sender: TObject);
+    procedure LightClick(Sender: TObject);
+    procedure DarkClick(Sender: TObject);
+    procedure FlagClick(Sender: TObject);
+    procedure OkClick(Sender: TObject);
+    procedure CancelClick(Sender: TObject);
+    procedure ResetClick(Sender: TObject);
+    procedure Finish(AResult: TModalResult);
+    procedure FormShow(Sender: TObject);
+    procedure EditSubmit(Sender: TObject);
+    procedure EditCancel(Sender: TObject);
+  end;
+
+procedure TFolderMarkDlg.SyncStyle;
+var
+  I: Integer;
+  Col: TAlphaColor;
+begin
+  for I := 0 to High(Swatches) do
+  begin
+    Col := TAlphaColor(Cardinal(Swatches[I].Tag));
+    if Col = Mark.Color then
+    begin
+      Swatches[I].Stroke.Kind := TBrushKind.Solid;
+      Swatches[I].Stroke.Color := Colors.SelectionColor;
+      Swatches[I].Stroke.Thickness := 2;
+    end
+    else
+    begin
+      Swatches[I].Stroke.Kind := TBrushKind.Solid;
+      Swatches[I].Stroke.Color := Colors.ControlStroke;
+      Swatches[I].Stroke.Thickness := 1;
+    end;
+  end;
+  if Assigned(LightBtn) then
+    LightBtn.SetSelected(Mark.Light);
+  if Assigned(DarkBtn) then
+    DarkBtn.SetSelected(not Mark.Light);
+end;
+
+procedure TFolderMarkDlg.RefreshPreview;
+var
+  Bmp: FMX.Graphics.TBitmap;
+begin
+  if (Base = nil) or (Preview = nil) or Mute then
+    Exit;
+  Bmp := nil;
+  RenderFolderMark(Base, Mark, Bmp);
+  try
+    if Bmp <> nil then
+      Preview.Bitmap.Assign(Bmp);
+  finally
+    Bmp.Free;
+  end;
+  SyncStyle;
+end;
+
+procedure TFolderMarkDlg.SwatchClick(Sender: TObject);
+begin
+  if not (Sender is TRectangle) then
+    Exit;
+  Mark.Color := TAlphaColor(Cardinal(TRectangle(Sender).Tag));
+  Mark.Light := ColorLuma(Mark.Color) < 165;
+  RefreshPreview;
+end;
+
+procedure TFolderMarkDlg.CustomClick(Sender: TObject);
+var
+  CC: TChooseColor;
+  Custom: array[0..15] of COLORREF;
+  Wnd: HWND;
+  Rec: TAlphaColorRec;
+begin
+  FillChar(CC, SizeOf(CC), 0);
+  FillChar(Custom, SizeOf(Custom), 0);
+  Rec.Color := Mark.Color;
+  CC.lStructSize := SizeOf(CC);
+  Wnd := FormToHWND(Self);
+  CC.hwndOwner := Wnd;
+  CC.rgbResult := RGB(Rec.R, Rec.G, Rec.B);
+  CC.lpCustColors := @Custom[0];
+  CC.Flags := CC_FULLOPEN or CC_RGBINIT;
+  if not ChooseColor(CC) then
+    Exit;
+  Mark.Color := RgbColor(GetRValue(CC.rgbResult), GetGValue(CC.rgbResult),
+    GetBValue(CC.rgbResult));
+  Mark.Light := ColorLuma(Mark.Color) < 165;
+  RefreshPreview;
+end;
+
+procedure SendWinEmojiHotkey;
+var
+  Inp: array[0..3] of TInput;
+begin
+  FillChar(Inp, SizeOf(Inp), 0);
+  Inp[0].Itype := INPUT_KEYBOARD;
+  Inp[0].ki.wVk := VK_LWIN;
+  Inp[0].ki.dwFlags := KEYEVENTF_EXTENDEDKEY;
+  Inp[1].Itype := INPUT_KEYBOARD;
+  Inp[1].ki.wVk := VK_OEM_PERIOD;
+  Inp[2].Itype := INPUT_KEYBOARD;
+  Inp[2].ki.wVk := VK_OEM_PERIOD;
+  Inp[2].ki.dwFlags := KEYEVENTF_KEYUP;
+  Inp[3].Itype := INPUT_KEYBOARD;
+  Inp[3].ki.wVk := VK_LWIN;
+  Inp[3].ki.dwFlags := KEYEVENTF_EXTENDEDKEY or KEYEVENTF_KEYUP;
+  SendInput(Length(Inp), @Inp[0], SizeOf(TInput));
+end;
+
+procedure TFolderMarkDlg.EmojiClick(Sender: TObject);
+begin
+  if Edit = nil then
+    Exit;
+  Edit.SetFocus;
+  TThread.ForceQueue(nil,
+    procedure
+    begin
+      if (csDestroying in ComponentState) or (Edit = nil) then
+        Exit;
+      Edit.SetFocus;
+      SendWinEmojiHotkey;
+    end);
+end;
+
+procedure TFolderMarkDlg.EditChange(Sender: TObject);
+var
+  S: string;
+begin
+  if Mute or (Edit = nil) then
+    Exit;
+  S := LimitScalars(Trim(Edit.Text), 3);
+  if S <> Edit.Text then
+  begin
+    Mute := True;
+    Edit.Text := S;
+    Mute := False;
+  end;
+  Mark.Letters := S;
+  RefreshPreview;
+end;
+
+procedure TFolderMarkDlg.LightClick(Sender: TObject);
+begin
+  Mark.Light := True;
+  RefreshPreview;
+end;
+
+procedure TFolderMarkDlg.DarkClick(Sender: TObject);
+begin
+  Mark.Light := False;
+  RefreshPreview;
+end;
+
+procedure TFolderMarkDlg.FlagClick(Sender: TObject);
+begin
+  if Mute then
+    Exit;
+  Mark.Bold := BoldBox.Checked;
+  Mark.Shadow := ShadowBox.Checked;
+  RefreshPreview;
+end;
+
+procedure TFolderMarkDlg.Finish(AResult: TModalResult);
+begin
+  CloseCode := AResult;
+  TThread.ForceQueue(nil,
+    procedure
+    begin
+      if csDestroying in ComponentState then
+        Exit;
+      ModalResult := CloseCode;
+    end);
+end;
+
+procedure TFolderMarkDlg.OkClick(Sender: TObject);
+begin
+  Mark.Letters := LimitScalars(Trim(Edit.Text), 3);
+  Mark.Bold := BoldBox.Checked;
+  Mark.Shadow := ShadowBox.Checked;
+  Finish(mrOk);
+end;
+
+procedure TFolderMarkDlg.CancelClick(Sender: TObject);
+begin
+  Finish(mrCancel);
+end;
+
+procedure TFolderMarkDlg.ResetClick(Sender: TObject);
+begin
+  Finish(mrNo);
+end;
+
+procedure TFolderMarkDlg.EditSubmit(Sender: TObject);
+begin
+  OkClick(Sender);
+end;
+
+procedure TFolderMarkDlg.EditCancel(Sender: TObject);
+begin
+  CancelClick(Sender);
+end;
+
+procedure TFolderMarkDlg.FormShow(Sender: TObject);
+var
+  C: TPointF;
+begin
+  if Assigned(HostForm) then
+  begin
+    C := HostForm.ClientToScreen(TPointF.Create(
+      HostForm.ClientWidth * 0.5, HostForm.ClientHeight * 0.5));
+    SetBounds(Round(C.X - Width * 0.5), Round(C.Y - Height * 0.5), Width, Height);
+  end;
+  if Assigned(Edit) then
+  begin
+    Edit.SelectAll;
+    Edit.SetFocus;
+  end;
+end;
+
+procedure TFolderMarkDlg.Build;
+var
+  Pal: TArray<TAlphaColor>;
+  I, Col, RowN: Integer;
+  Card, Plate: TRectangle;
+  SwatchHost, RowHost, Footer, BtnRow: TLayout;
+  Title: TText;
+  Sw: TRectangle;
+  Shadow: TShadowEffect;
+  Btn: TFluentButton;
+
+  function AddCaption(const AText: string): TText;
+  begin
+    Result := TText.Create(Self);
+    Result.Parent := Card;
+    Result.Align := TAlignLayout.Top;
+    Result.Height := 22;
+    Result.Text := AText;
+    ApplyFluentText(Result, 13, False);
+    Result.TextSettings.FontColor := Colors.SubTextColor;
+    Result.TextSettings.HorzAlign := TTextAlign.Leading;
+    Result.TextSettings.VertAlign := TTextAlign.Center;
+    Result.HitTest := False;
+  end;
+
+begin
+  if Colors.TextColor = 0 then
+    Colors := GetThemeColors(ActiveAppTheme);
+  Caption := L('dock.mark.title');
+  BorderStyle := TFmxFormBorderStyle.None;
+  Padding.Rect := TRectF.Create(0, 0, 0, 0);
+  if HostForm = nil then
+    Position := TFormPosition.MainFormCenter
+  else
+    Position := TFormPosition.Designed;
+  Width := 472;
+  Height := 620;
+  Fill.Kind := TBrushKind.Solid;
+  Fill.Color := TAlphaColors.Null;
+  Transparency := True;
+  CloseCode := mrNone;
+
+  Card := TRectangle.Create(Self);
+  Card.Parent := Self;
+  Card.Align := TAlignLayout.Client;
+  Card.ClipChildren := False;
+  Card.XRadius := 10;
+  Card.YRadius := 10;
+  Card.Fill.Kind := TBrushKind.Solid;
+  Card.Fill.Color := Colors.CardBackground;
+  Card.Stroke.Kind := TBrushKind.Solid;
+  Card.Stroke.Color := Colors.ControlStroke;
+
+  Shadow := TShadowEffect.Create(Card);
+  Shadow.Parent := Card;
+  ApplyFluentShadow(Shadow, Colors.IsDark);
+
+  Title := TText.Create(Self);
+  Title.Parent := Card;
+  Title.Align := TAlignLayout.Top;
+  Title.Height := 28;
+  Title.Text := L('dock.mark.title');
+  ApplyFluentText(Title, 16, True);
+  Title.TextSettings.HorzAlign := TTextAlign.Leading;
+  Title.TextSettings.VertAlign := TTextAlign.Center;
+  Title.TextSettings.FontColor := Colors.TextColor;
+  Title.HitTest := False;
+
+  RowHost := TLayout.Create(Self);
+  RowHost.Parent := Card;
+  RowHost.Align := TAlignLayout.Top;
+  RowHost.Height := 136;
+  RowHost.Margins.Top := 8;
+  Plate := TRectangle.Create(Self);
+  Plate.Parent := RowHost;
+  Plate.Align := TAlignLayout.Center;
+  Plate.Width := 128;
+  Plate.Height := 128;
+  Plate.XRadius := 8;
+  Plate.YRadius := 8;
+  Plate.Fill.Color := Colors.LayerBackground;
+  Plate.Stroke.Kind := TBrushKind.Solid;
+  Plate.Stroke.Color := Colors.ControlStroke;
+  Plate.HitTest := False;
+  Preview := TImage.Create(Self);
+  Preview.Parent := Plate;
+  Preview.Align := TAlignLayout.Client;
+  Preview.Margins.Rect := TRectF.Create(8, 8, 8, 8);
+  Preview.WrapMode := TImageWrapMode.Fit;
+  Preview.HitTest := False;
+
+  SwatchHost := TLayout.Create(Self);
+  SwatchHost.Parent := Card;
+  SwatchHost.Align := TAlignLayout.Top;
+  SwatchHost.Height := 74;
+  SwatchHost.Margins.Top := 4;
+  Pal := MarkPalette;
+  SetLength(Swatches, Length(Pal));
+  for I := 0 to High(Pal) do
+  begin
+    Col := I mod 10;
+    RowN := I div 10;
+    Sw := TRectangle.Create(Self);
+    Sw.Parent := SwatchHost;
+    Sw.SetBounds(Col * 40, RowN * 38, 34, 34);
+    Sw.Fill.Color := Pal[I];
+    Sw.XRadius := 6;
+    Sw.YRadius := 6;
+    Sw.Tag := NativeInt(Pal[I]);
+    Sw.HitTest := True;
+    Sw.Cursor := crHandPoint;
+    Sw.OnClick := SwatchClick;
+    Swatches[I] := Sw;
+  end;
+
+  RowHost := TLayout.Create(Self);
+  RowHost.Parent := Card;
+  RowHost.Align := TAlignLayout.Top;
+  RowHost.Height := 40;
+  RowHost.Margins.Top := 6;
+  Btn := CreateFluentButton(Self, RowHost, '', L('dock.mark.custom'), fbkStandard, 188, CustomClick);
+  Btn.ApplyTheme(Colors);
+
+  { Align=Top: контрол с Top=0 встаёт сразу под заголовком. Подпись после
+    кнопки оказывается над ней. }
+  AddCaption(L('dock.mark.color')).Margins.Top := 10;
+
+  RowHost := TLayout.Create(Self);
+  RowHost.Parent := Card;
+  RowHost.Align := TAlignLayout.Top;
+  RowHost.Height := 36;
+  RowHost.Margins.Top := 4;
+  Edit := TFluentEdit.Create(Self);
+  Edit.Parent := RowHost;
+  Edit.Align := TAlignLayout.Left;
+  Edit.Width := 200;
+  Edit.FillMode := fefSubtle;
+  Edit.FontSize := 16;
+  Edit.ApplyTheme(Colors);
+  Edit.Text := Mark.Letters;
+  Edit.OnChange := EditChange;
+  Edit.OnSubmit := EditSubmit;
+  Edit.OnCancel := EditCancel;
+  Btn := CreateFluentButton(Self, RowHost, #$E76E, '', fbkSubtle, 36, EmojiClick);
+  Btn.Margins.Rect := TRectF.Create(6, 0, 0, 0);
+  Btn.ApplyTheme(Colors);
+
+  AddCaption(L('dock.mark.text')).Margins.Top := 10;
+
+  RowHost := TLayout.Create(Self);
+  RowHost.Parent := Card;
+  RowHost.Align := TAlignLayout.Top;
+  RowHost.Height := 40;
+  RowHost.Margins.Top := 8;
+  LightBtn := CreateFluentButton(Self, RowHost, '', L('dock.mark.light'), fbkSubtle, 132, LightClick);
+  LightBtn.ApplyTheme(Colors);
+  DarkBtn := CreateFluentButton(Self, RowHost, '', L('dock.mark.dark'), fbkSubtle, 132, DarkClick);
+  DarkBtn.ApplyTheme(Colors);
+
+  RowHost := TLayout.Create(Self);
+  RowHost.Parent := Card;
+  RowHost.Align := TAlignLayout.Top;
+  RowHost.Height := 36;
+  RowHost.Margins.Top := 4;
+  BoldBox := TFluentCheckRow.Create(Self);
+  BoldBox.Setup(RowHost, L('dock.mark.bold'), Mark.Bold);
+  BoldBox.Align := TAlignLayout.Left;
+  BoldBox.Width := 190;
+  BoldBox.ApplyTheme(Colors);
+  BoldBox.OnChange := FlagClick;
+  ShadowBox := TFluentCheckRow.Create(Self);
+  ShadowBox.Setup(RowHost, L('dock.mark.shadow'), Mark.Shadow);
+  ShadowBox.Align := TAlignLayout.Left;
+  ShadowBox.Width := 210;
+  ShadowBox.Margins.Left := 8;
+  ShadowBox.ApplyTheme(Colors);
+  ShadowBox.OnChange := FlagClick;
+
+  Footer := TLayout.Create(Self);
+  Footer.Parent := Card;
+  Footer.Align := TAlignLayout.Bottom;
+  Footer.Height := 44;
+  Footer.Margins.Top := 10;
+  Btn := CreateFluentButton(Self, Footer, '', L('dock.mark.reset'), fbkStandard, 156, ResetClick);
+  Btn.Align := TAlignLayout.Left;
+  Btn.ApplyTheme(Colors);
+  BtnRow := TLayout.Create(Self);
+  BtnRow.Parent := Footer;
+  BtnRow.Align := TAlignLayout.Right;
+  BtnRow.Width := 236;
+  Btn := CreateFluentButton(Self, BtnRow, '', L('dock.mark.cancel'), fbkStandard, 110, CancelClick);
+  Btn.ApplyTheme(Colors);
+  Btn := CreateFluentButton(Self, BtnRow, '', L('dock.mark.ok'), fbkAccent, 110, OkClick);
+  Btn.ApplyTheme(Colors);
+
+  Card.Margins.Rect := TRectF.Create(16, 12, 16, 18);
+  Card.Padding.Rect := TRectF.Create(16, 14, 16, 12);
+  OnShow := FormShow;
+  SyncStyle;
+end;
+
+procedure TLaunchDock.CommitFolderMark(ATile: TFmxObject; ABmp: FMX.Graphics.TBitmap;
+  const ALetters: string; AColor: TAlphaColor; ALight, ABold, AShadow, ALock: Boolean);
+var
+  Tile: TDockTile;
+  Mark: TFolderMark;
+  Old, Cache, Fn: string;
+begin
+  Tile := TileOf(ATile);
+  if (Tile = nil) or Tile.IsSep or (ABmp = nil) then
+    Exit;
+  Mark.Letters := LimitScalars(ALetters, 3);
+  Mark.Color := AColor;
+  Mark.Light := ALight;
+  Mark.Bold := ABold;
+  Mark.Shadow := AShadow;
+  ForceDirectories(DockIconsDir);
+  Cache := DockCacheName(Tile.ItemPath);
+  Fn := DockCachePath(Cache);
+  try
+    ABmp.SaveToFile(Fn);
+    WriteMarkTrailer(Fn, Mark);
+  except
+    ShowToast(L('dock.badpic'));
+    Exit;
+  end;
+  Old := Tile.IconFile;
+  Tile.IconFile := Cache;
+  if (Old <> '') and not SameText(Old, Cache) then
+    ForgetIconFile(Old);
+  Tile.IconLocked := ALock;
+  Tile.FailCount := 0;
+  Tile.LastFailTick := 0;
+  Tile.IsBroken := False;
+  Tile.Icon.Bitmap.Assign(ABmp);
+  Tile.Icon.Visible := True;
+  Tile.Fallback.Visible := False;
+  Tile.ApplyVisual(FColors, FHoverTile = Tile);
+  ScheduleNotifyChanged;
+end;
+
+procedure TLaunchDock.MenuMarkClick(Sender: TObject);
+var
+  Tile: TDockTile;
+  Pix: TBytes;
+  W, H, Res: Integer;
+  Base, OutBmp: FMX.Graphics.TBitmap;
+  Dlg: TFolderMarkDlg;
+  Mark: TFolderMark;
+  Fn: string;
+  OwnerForm: TComponent;
+  Flags: Byte;
+begin
+  Tile := TileOf(FMenuTile);
+  if (Tile = nil) or (Tile.Kind <> dkFolder) or IsRecycleBinPath(Tile.ItemPath) then
+    Exit;
+  if not GenericFolderPixels(Pix, W, H) then
+  begin
+    ShowToast(L('dock.badpic'));
+    Exit;
+  end;
+  Base := nil;
+  RawToFmxBitmap(Pix, W, H, Base);
+  if Base = nil then
+  begin
+    ShowToast(L('dock.badpic'));
+    Exit;
+  end;
+  Fn := DockCachePath(DockCacheName(Tile.ItemPath));
+  if (Tile.IconFile <> '') and TFile.Exists(DockCachePath(Tile.IconFile)) then
+    Fn := DockCachePath(Tile.IconFile);
+  if not ReadMarkTrailer(Fn, Mark, Flags) then
+    Mark := AutoFolderMark(MakeDockCaption(Tile.ItemPath));
+  OwnerForm := Application;
+  if (Root <> nil) and (Root.GetObject is TComponent) then
+    OwnerForm := TComponent(Root.GetObject);
+  Dlg := TFolderMarkDlg.CreateNew(OwnerForm);
+  OutBmp := nil;
+  try
+    Dlg.Base := Base;
+    Dlg.Colors := FColors;
+    if OwnerForm is TCommonCustomForm then
+      Dlg.HostForm := TCommonCustomForm(OwnerForm);
+    Dlg.Mark := Mark;
+    Dlg.Build;
+    Dlg.RefreshPreview;
+    Res := Dlg.ShowModal;
+    if Res = mrNone then
+      Res := Dlg.CloseCode;
+    Mark := Dlg.Mark;
+    if Res = mrNo then
+      Mark := AutoFolderMark(MakeDockCaption(Tile.ItemPath));
+    if (Res = mrOk) or (Res = mrNo) then
+    begin
+      RenderFolderMark(Base, Mark, OutBmp);
+      if OutBmp <> nil then
+        CommitFolderMark(Tile, OutBmp, Mark.Letters, Mark.Color, Mark.Light,
+          Mark.Bold, Mark.Shadow, Res = mrOk);
+    end;
+  finally
+    OutBmp.Free;
+    Dlg.Free;
+    Base.Free;
   end;
 end;
 
@@ -2755,6 +4160,12 @@ begin
   if Assigned(FOnChanged) then
     FOnChanged(Self);
 end;
+
+initialization
+  GFolderLock := TCriticalSection.Create;
+
+finalization
+  GFolderLock.Free;
 
 end.
 

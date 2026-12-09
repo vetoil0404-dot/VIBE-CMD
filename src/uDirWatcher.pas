@@ -18,12 +18,14 @@ type
   private
     FPath: string;
     FOnChange: TDirChangeNotify;
+    FOnLost: TNotifyEvent;
     FThread: TThread;
     FStopEvent: TEvent;
     FRemote: Boolean;
     FNeedsRetry: Boolean;
     procedure StopThread;
     procedure FireChange;
+    procedure NoteStopped;
     function GetNeedsRetry: Boolean;
   public
     constructor Create;
@@ -31,6 +33,8 @@ type
     procedure Watch(const APath: string);
     procedure Stop;
     property OnChange: TDirChangeNotify read FOnChange write FOnChange;
+    { Поток умер сам: каталог надо перечитать и слежение поднять заново. }
+    property OnLost: TNotifyEvent read FOnLost write FOnLost;
     property Path: string read FPath;
     { Тип тома ещё не известен, либо поток слежения уже завершился. }
     property NeedsRetry: Boolean read GetNeedsRetry;
@@ -78,42 +82,96 @@ const
                  FILE_NOTIFY_CHANGE_DIR_NAME or
                  FILE_NOTIFY_CHANGE_SIZE or
                  FILE_NOTIFY_CHANGE_LAST_WRITE;
+  { Тишина после пачки. Хвост дочитывается отдельным сигналом. }
+  QuietMs = 120;
+  { Пока программа пишет без паузы, список всё равно обновляется. }
+  BurstMs = 400;
 var
   ChangeHandle: THandle;
   Handles: array[0..1] of THandle;
   WaitRes: DWORD;
+  BurstTick: Cardinal;
+
+  procedure Signal;
+  begin
+    if FOwner = nil then
+      Exit;
+    Queue(procedure
+      begin
+        if Assigned(FOwner) then
+          FOwner.FireChange;
+      end);
+  end;
+
+  function OpenWatch: Boolean;
+  begin
+    if (ChangeHandle <> 0) and (ChangeHandle <> INVALID_HANDLE_VALUE) then
+      FindCloseChangeNotification(ChangeHandle);
+    ChangeHandle := FindFirstChangeNotification(PChar(FPath), False, NotifyFilter);
+    Result := ChangeHandle <> INVALID_HANDLE_VALUE;
+    if Result then
+      Handles[0] := ChangeHandle;
+  end;
+
+  function Rearm: Boolean;
+  begin
+    Result := FindNextChangeNotification(ChangeHandle);
+    if Result then
+      Exit;
+    { Буфер ядра переполнен или хэндл умер. Иначе пачка файлов теряется. }
+    Signal;
+    Result := OpenWatch;
+  end;
 {$ENDIF}
 begin
   {$IFDEF MSWINDOWS}
-  ChangeHandle := FindFirstChangeNotification(PChar(FPath), False, NotifyFilter);
-  if ChangeHandle = INVALID_HANDLE_VALUE then
-    Exit;
+  ChangeHandle := INVALID_HANDLE_VALUE;
   try
-    Handles[0] := ChangeHandle;
+    if not OpenWatch then
+      Exit;
     Handles[1] := FStopEvent;
     while not Terminated do
     begin
       WaitRes := WaitForMultipleObjects(2, @Handles[0], False, INFINITE);
       if Terminated or (WaitRes = WAIT_OBJECT_0 + 1) or (WaitRes = WAIT_FAILED) then
         Break;
-      if WaitRes = WAIT_OBJECT_0 then
-      begin
-        repeat
-          if not FindNextChangeNotification(ChangeHandle) then
-            Break;
-          WaitRes := WaitForMultipleObjects(2, @Handles[0], False, 300);
-        until (WaitRes <> WAIT_OBJECT_0) or Terminated;
-        if Terminated or (WaitRes = WAIT_OBJECT_0 + 1) then
+      if WaitRes <> WAIT_OBJECT_0 then
+        Continue;
+      if not Rearm then
+        Break;
+      { Первое изменение не ждёт тишины: файл должен появиться сразу. }
+      Signal;
+      BurstTick := GetTickCount;
+      repeat
+        WaitRes := WaitForMultipleObjects(2, @Handles[0], False, QuietMs);
+        if Terminated or (WaitRes = WAIT_OBJECT_0 + 1) or (WaitRes = WAIT_FAILED) then
           Break;
-        Queue(procedure
-          begin
-            if Assigned(FOwner) then
-              FOwner.FireChange;
-          end);
-      end;
+        if WaitRes <> WAIT_OBJECT_0 then
+          Break;
+        if not Rearm then
+        begin
+          WaitRes := WAIT_FAILED;
+          Break;
+        end;
+        if Cardinal(GetTickCount - BurstTick) >= BurstMs then
+        begin
+          Signal;
+          BurstTick := GetTickCount;
+        end;
+      until False;
+      if Terminated or (WaitRes = WAIT_OBJECT_0 + 1) or (WaitRes = WAIT_FAILED) then
+        Break;
+      Signal;
     end;
   finally
-    FindCloseChangeNotification(ChangeHandle);
+    if (ChangeHandle <> 0) and (ChangeHandle <> INVALID_HANDLE_VALUE) then
+      FindCloseChangeNotification(ChangeHandle);
+    if not Terminated then
+      Queue(procedure
+        begin
+          if Assigned(FOwner) then
+            FOwner.NoteStopped;
+        end);
   end;
   {$ENDIF}
 end;
@@ -129,6 +187,7 @@ end;
 destructor TDirWatcher.Destroy;
 begin
   FOnChange := nil;
+  FOnLost := nil;
   Stop;
   FStopEvent.Free;
   inherited;
@@ -221,6 +280,15 @@ procedure TDirWatcher.FireChange;
 begin
   if Assigned(FOnChange) and (FPath <> '') then
     FOnChange(FPath);
+end;
+
+procedure TDirWatcher.NoteStopped;
+begin
+  if FPath = '' then
+    Exit;
+  FNeedsRetry := True;
+  if Assigned(FOnLost) then
+    FOnLost(Self);
 end;
 
 function TDirWatcher.GetNeedsRetry: Boolean;

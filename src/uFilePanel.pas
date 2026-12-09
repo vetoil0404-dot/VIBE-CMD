@@ -7,7 +7,7 @@ uses
   Winapi.Windows, Winapi.Messages, Winapi.ShellAPI, Winapi.ActiveX, Vcl.Graphics,
   {$ENDIF}
   System.IOUtils, System.SysUtils, System.Classes, System.Types, System.UITypes,
-  System.Generics.Collections, System.Math, System.Masks, System.StrUtils,
+  System.Generics.Collections, System.Math, System.Math.Vectors, System.Masks, System.StrUtils,
   System.Rtti, System.SyncObjs,
   FMX.Types, FMX.Controls, FMX.Forms, FMX.Objects, FMX.Layouts,
   FMX.StdCtrls, FMX.Graphics, FMX.Ani, FMX.Surfaces, FMX.Platform,
@@ -197,10 +197,22 @@ type
     FSizePaintTick: UInt64;
     FSizeSortTick: UInt64;
     FDirChangeTimer: TTimer;
-    FDirChangePath: string;
+    FDirChangePaths: TStringList;
     FWatchRetryTimer: TTimer;
     FWatchRetryLeft: Integer;
     FWatchArmTick: Cardinal;
+    FAnimTimer: TTimer;
+    FAnimBmp: TBitmap;
+    FAnimKind: TPanelAnim;
+    FAnimTick: Cardinal;
+    FAnimEnter: Boolean;
+    FAnimHold: Boolean;
+    FAnimPlaying: Boolean;
+    FAnimCapture: Boolean;
+    FWheelTimer: TTimer;
+    FWheelTarget: Single;
+    FWheelVel: Single;
+    FWheelApplying: Boolean;
     FTabs: TList<TFileTab>;
     FActiveTabIndex: Integer;
     FColors: TThemeColors;
@@ -227,6 +239,7 @@ type
     FKeepSelPaths: TStringList;
     FKeepSelFocus: string;
     FOnQuickView: TQuickViewEvent;
+    FOnPreviewActive: TNotifyEvent;
     FOnPathChanged: TPathChangedEvent;
     FOnRecycleAct: TRecycleActEvent;
     FOnPinDock: TPinDockEvent;
@@ -356,6 +369,16 @@ type
 
 
     procedure PaintBoxPaint(Sender: TObject; Canvas: TCanvas);
+    function PathIsAncestor(const AParent, AChild: string): Boolean;
+    procedure StopPanelAnim;
+    procedure NoteFolderAnim(const AOld, ANew: string);
+    procedure PlayFolderAnim;
+    function AnimProgress: Single;
+    procedure DrawFolderAnimOverlay(Canvas: TCanvas; VPos, ViewH, W, AProgress: Single);
+    procedure AnimTimerTick(Sender: TObject);
+    procedure WheelTimerTick(Sender: TObject);
+    procedure StopWheelGlide;
+    function WheelGlideHeld: Boolean;
     procedure PaintBoxMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
     procedure PaintBoxMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
     procedure PaintBoxMouseUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
@@ -604,6 +627,7 @@ type
     function TabMatchesWatch(const ATabPath, AWatchPath: string): Boolean;
     procedure WatchCurrentPath;
     procedure HandleDirChange(const APath: string);
+    procedure HandleDirWatchLost(Sender: TObject);
     procedure CaptureSelection(APaths: TStringList; out AFocus: string);
     procedure CaptureTabSelection(AIndex: Integer; APaths: TStringList; out AFocus: string);
     procedure RestoreTabSelection(AIndex: Integer; AEntries: uFileModel.TFileEntryList;
@@ -773,6 +797,7 @@ type
     property SortAscending: Boolean read GetCurrentSortAsc;
     property OnActivate: TNotifyEvent read FOnActivate write FOnActivate;
     property OnQuickView: TQuickViewEvent read FOnQuickView write FOnQuickView;
+    property OnPreviewActive: TNotifyEvent read FOnPreviewActive write FOnPreviewActive;
     property OnPathChanged: TPathChangedEvent read FOnPathChanged write FOnPathChanged;
     property OnRecycleAct: TRecycleActEvent read FOnRecycleAct write FOnRecycleAct;
     property OnPinDock: TPinDockEvent read FOnPinDock write FOnPinDock;
@@ -783,6 +808,7 @@ type
     property OnDropCopyMove: TPanelCopyMoveEvent read FOnDropCopyMove write FOnDropCopyMove;
     function IsOffline: Boolean;
     function IsPreviewActive: Boolean;
+    function PreviewWidthFloor: Single;
     function PreviewHasFocus: Boolean;
     function PreviewMediaSpace: Boolean;
     procedure ShowPreview(const APath: string);
@@ -975,6 +1001,11 @@ const
   TILE_TEXT_ZONE = 45;
   SCROLLBAR_RESERVE = 18;
   MAX_DIR_HISTORY = 80;
+  { Колесо списку. Ті самі числа, що в доці. Вибіг короткий, край без пружини. }
+  WHEEL_SCALE = 0.30;
+  WHEEL_FRICTION = 0.82;
+  WHEEL_APPROACH = 0.075;
+  WHEEL_VEL_KICK = 0.08;
 
 function NormDirHistoryPath(const APath: string): string;
 begin
@@ -1087,8 +1118,12 @@ begin
       begin
         FolderSizeWake;
       end);
+  FDirChangePaths := TStringList.Create;
+  FDirChangePaths.CaseSensitive := False;
+  FDirChangePaths.Sorted := True;
+  FDirChangePaths.Duplicates := dupIgnore;
   FDirChangeTimer := TTimer.Create(Self);
-  FDirChangeTimer.Interval := 800;
+  FDirChangeTimer.Interval := 200;
   FDirChangeTimer.Enabled := False;
   FDirChangeTimer.OnTimer := DirChangeTimerTick;
   FWatchRetryTimer := TTimer.Create(Self);
@@ -1097,6 +1132,15 @@ begin
   FWatchRetryTimer.OnTimer := WatchRetryTick;
   FWatchRetryLeft := 0;
   FWatchArmTick := 0;
+  FAnimKind := paNone;
+  FAnimTimer := TTimer.Create(Self);
+  FAnimTimer.Interval := 16;
+  FAnimTimer.Enabled := False;
+  FAnimTimer.OnTimer := AnimTimerTick;
+  FWheelTimer := TTimer.Create(Self);
+  FWheelTimer.Interval := 16;
+  FWheelTimer.Enabled := False;
+  FWheelTimer.OnTimer := WheelTimerTick;
   FLoadWatchTimer := TTimer.Create(Self);
   FLoadWatchTimer.Interval := 400;
   FLoadWatchTimer.Enabled := False;
@@ -1136,6 +1180,9 @@ end;
 destructor TFilePanel.Destroy;
 begin
   FDestroying := True;
+  StopPanelAnim;
+  if Assigned(FWheelTimer) then
+    FWheelTimer.Enabled := False;
   if GFilePanels <> nil then
     GFilePanels.Remove(Self);
   if Assigned(GlobalThumbCache) then
@@ -1208,6 +1255,7 @@ begin
     if Assigned(Tab.Watcher) then
     begin
       Tab.Watcher.OnChange := nil;
+      Tab.Watcher.OnLost := nil;
       FreeAndNil(Tab.Watcher);
     end;
     if Assigned(Tab.Scrollbar) then FreeAndNil(Tab.Scrollbar);
@@ -1217,6 +1265,7 @@ begin
 
   FTabs.Clear;
   FreeAndNil(FTabs);
+  FreeAndNil(FDirChangePaths);
   FreeAndNil(FTabsBar);
   FreeAndNil(FCrumbPaths);
   FreeAndNil(FDriveLast);
@@ -1942,9 +1991,9 @@ begin
     for var Hj := 0 to FBtnHome.Children[Hi].ChildrenCount - 1 do
       if FBtnHome.Children[Hi].Children[Hj] is TText then
       begin
-        TText(FBtnHome.Children[Hi].Children[Hj]).Font.Family := 'Segoe MDL2 Assets';
+        TText(FBtnHome.Children[Hi].Children[Hj]).Font.Family := FluentIconFamily;
         TText(FBtnHome.Children[Hi].Children[Hj]).TextSettings.Font.Family :=
-          'Segoe MDL2 Assets';
+          FluentIconFamily;
       end;
 
   FCrumbsBox := THorzScrollBox.Create(Self);
@@ -2181,6 +2230,14 @@ begin
   Result := Assigned(FPreview) and FPreview.Visible;
 end;
 
+function TFilePanel.PreviewWidthFloor: Single;
+begin
+  if IsPreviewActive then
+    Result := MediaChromeMinWidth
+  else
+    Result := 0;
+end;
+
 function TFilePanel.PreviewHasFocus: Boolean;
 begin
   Result := Assigned(FPreview) and FPreview.Visible and FPreview.HasKeyboardFocus;
@@ -2213,25 +2270,35 @@ begin
 end;
 
 procedure TFilePanel.ShowPreview(const APath: string);
+var
+  Was: Boolean;
 begin
   if FPreview = nil then
     Exit;
+  Was := FPreview.Visible;
   FPreview.Visible := True;
   FPreview.BringToFront;
   SyncPreviewList;
   ApplyPreviewChrome;
   FPreview.LoadFile(APath);
+  if not Was and Assigned(FOnPreviewActive) then
+    FOnPreviewActive(Self);
 end;
 
 procedure TFilePanel.HidePreview;
+var
+  Was: Boolean;
 begin
   if FPreview = nil then
     Exit;
+  Was := FPreview.Visible;
   FPreview.ClearPreview;
   FPreview.Visible := False;
   if Assigned(FChromeStack) then
     FChromeStack.Visible := True;
   SyncPreviewList;
+  if Was and Assigned(FOnPreviewActive) then
+    FOnPreviewActive(Self);
 end;
 
 procedure TFilePanel.PreviewFile(const APath: string);
@@ -3339,9 +3406,9 @@ begin
     Glyph.Width := 22;
     Glyph.Margins.Rect := TRectF.Create(8, 0, 4, 0);
     Glyph.Text := DriveKindIcon(Info.Kind);
-    Glyph.Font.Family := 'Segoe MDL2 Assets';
+    Glyph.Font.Family := FluentIconFamily;
     Glyph.Font.Size := 16;
-    Glyph.TextSettings.Font.Family := 'Segoe MDL2 Assets';
+    Glyph.TextSettings.Font.Family := FluentIconFamily;
     Glyph.TextSettings.Font.Size := 16;
     Glyph.TextSettings.FontColor := FColors.TextColor;
     Glyph.TextSettings.HorzAlign := TTextAlign.Center;
@@ -4540,8 +4607,14 @@ end;
 procedure TFilePanel.ScrollBoxViewportPositionChange(Sender: TObject;
   const OldViewportPosition, NewViewportPosition: TPointF; const ContentSizeChanged: Boolean);
 begin
+  { Колесо само рухає вид. Клавіші, смуга і перетягування лишаються миттєвими. }
+  if not FWheelApplying and Assigned(FWheelTimer) and FWheelTimer.Enabled then
+  begin
+    FWheelTarget := NewViewportPosition.Y;
+    StopWheelGlide;
+  end;
   { Сдвиг от пользователя снимает удержание. Сброс при перестройке списка — нет. }
-  if not FRestoringScroll and (FApplyingList = 0) then
+  if not FRestoringScroll and (FApplyingList = 0) and not FWheelApplying then
   begin
     FLockScroll := False;
     Inc(FLockGen);
@@ -6262,6 +6335,7 @@ begin
   Prev := FActiveTabIndex;
   if (Prev >= 0) and (Prev < FTabs.Count) and (Prev <> AIndex) then
   begin
+    StopWheelGlide;
     SuspendNameFilter;
     SaveTabCursor(Prev);
   end;
@@ -6360,6 +6434,7 @@ begin
   if Assigned(Tab.Watcher) then
   begin
     Tab.Watcher.OnChange := nil;
+    Tab.Watcher.OnLost := nil;
     FreeAndNil(Tab.Watcher);
   end;
   if Assigned(Tab.Scrollbar) then FreeAndNil(Tab.Scrollbar);
@@ -6701,6 +6776,9 @@ begin
     Exit;
   end;
 
+  { Корень архива не проходит обычный Navigate: снимок ещё со старым списком. }
+  NoteFolderAnim(AFrom, APath);
+
   Tab := FTabs[ATab];
   Tab.Path := APath;
   Tab.Loaded := False;
@@ -6848,6 +6926,7 @@ begin
   { Корень архива снаружи: путь и крошки только после чтения каталога. }
   if ShouldProbeArchive(GetCurrentPathImpl, TargetPath) then
   begin
+    StopWheelGlide;
     ProbeArchiveEnter(TargetPath, ASelectPath);
     Exit;
   end;
@@ -6856,6 +6935,12 @@ begin
     HidePreview;
 
   SameDir := SameDirHistoryPath(GetCurrentPathImpl, TargetPath);
+  { Снимок до очистки сети и корзины. Та же папка, сортировка и обновление сюда не попадают. }
+  if not SameDir then
+  begin
+    StopWheelGlide;
+    NoteFolderAnim(OldPath, TargetPath);
+  end;
   CurEntries := GetCurrentEntries;
 
   if FTabs.Count = 0 then
@@ -7624,6 +7709,8 @@ begin
     FTabs[AIndex] := Tab;
     if AIndex = FActiveTabIndex then
     begin
+      if FAnimHold and (ADone or (Assigned(Tab.Entries) and (Tab.Entries.Count > 0))) then
+        PlayFolderAnim;
       if FNameFilter <> '' then
         CommitNameFilter(False)
       else
@@ -8312,6 +8399,7 @@ begin
               else if ASelectPath <> '' then
                 ApplyCursorAfterLoad(Cur.Entries, ASelectPath, False);
             end;
+            PlayFolderAnim;
             UpdateStatusText;
             RebuildContent;
             UpdateLoadChrome;
@@ -8454,6 +8542,11 @@ begin
           Cur.LoadError := L('panel.link.lost');
         end;
         FTabs[TabIdx] := Cur;
+        if (TabIdx = FActiveTabIndex) and FAnimHold then
+        begin
+          PlayFolderAnim;
+          RebuildContent;
+        end;
         if TabIdx <> FActiveTabIndex then
           HoldInactiveRemote(TabIdx);
         SharePathChunk(TabIdx, Path, nil, True, AError);
@@ -8479,6 +8572,7 @@ begin
           begin
             if Assigned(FSelectionManager) then
               FSelectionManager.ResetState(0);
+            PlayFolderAnim;
             UpdateStatusText;
             RebuildContent;
           end;
@@ -8608,11 +8702,276 @@ begin
     FTabs[FActiveTabIndex].Scrollbar.UpdateThumb;
 end;
 
+function TFilePanel.PathIsAncestor(const AParent, AChild: string): Boolean;
+var
+  ParentPath, ChildPath: string;
+begin
+  ParentPath := ExcludeTrailingPathDelimiter(AParent);
+  ChildPath := ExcludeTrailingPathDelimiter(AChild);
+  if (ParentPath = '') or (ChildPath = '') or SameText(ParentPath, ChildPath) then
+    Exit(False);
+  Result := StartsText(IncludeTrailingPathDelimiter(ParentPath),
+    IncludeTrailingPathDelimiter(ChildPath));
+end;
+
+procedure TFilePanel.StopPanelAnim;
+begin
+  FAnimPlaying := False;
+  FAnimHold := False;
+  FAnimCapture := False;
+  if Assigned(FAnimTimer) then
+    FAnimTimer.Enabled := False;
+  FreeAndNil(FAnimBmp);
+end;
+
+procedure TFilePanel.NoteFolderAnim(const AOld, ANew: string);
+var
+  SB: TVertScrollBox;
+  PB: TPaintBox;
+  Bmp: TBitmap;
+  W, H: Single;
+  Kind: TPanelAnim;
+begin
+  if FDestroying then
+    Exit;
+  Kind := paNone;
+  if Assigned(FSettings) then
+    Kind := FSettings.PanelAnim;
+  if Kind = paNone then
+  begin
+    StopPanelAnim;
+    Exit;
+  end;
+  { Обрыв текущего кадра: в снимок попадает живой список, без наложений. }
+  FAnimPlaying := False;
+  if Assigned(FAnimTimer) then
+    FAnimTimer.Enabled := False;
+  FAnimKind := Kind;
+  FAnimEnter := not PathIsAncestor(ANew, AOld);
+  if VisualCount > 0 then
+  begin
+    SB := CurrentScrollBox;
+    PB := CurrentPaintBox;
+    W := 0;
+    H := 0;
+    if Assigned(SB) then
+    begin
+      W := SB.Width;
+      H := SB.Height;
+    end;
+    if (PB = nil) or (W < 2) or (H < 2) then
+      FAnimHold := FAnimBmp <> nil
+    else
+    begin
+      Bmp := nil;
+      FAnimCapture := True;
+      try
+        try
+          Bmp := TBitmap.Create(Max(1, Round(W)), Max(1, Round(H)));
+          PaintBoxPaint(PB, Bmp.Canvas);
+        except
+          FreeAndNil(Bmp);
+        end;
+      finally
+        FAnimCapture := False;
+      end;
+      if Bmp <> nil then
+      begin
+        FreeAndNil(FAnimBmp);
+        FAnimBmp := Bmp;
+      end;
+      FAnimHold := FAnimBmp <> nil;
+    end;
+  end
+  else if FAnimBmp = nil then
+    FAnimHold := False
+  else
+    FAnimHold := True;
+end;
+
+procedure TFilePanel.PlayFolderAnim;
+begin
+  if not FAnimHold then
+    Exit;
+  FAnimHold := False;
+  if FDestroying or (FAnimBmp = nil) or (FAnimKind = paNone) or
+     not Assigned(FAnimTimer) then
+  begin
+    StopPanelAnim;
+    Exit;
+  end;
+  FAnimPlaying := True;
+  FAnimTick := GetTickCount;
+  FAnimTimer.Enabled := True;
+end;
+
+function TFilePanel.AnimProgress: Single;
+var
+  Dur, Elapsed: Cardinal;
+  T: Single;
+begin
+  if FAnimKind in [paShift, paScale] then
+    Dur := 140
+  else
+    Dur := 120;
+  Elapsed := GetTickCount - FAnimTick;
+  if Elapsed >= Dur then
+    Exit(1);
+  T := Elapsed / Dur;
+  Result := T * T * (3 - 2 * T);
+end;
+
+procedure TFilePanel.DrawFolderAnimOverlay(Canvas: TCanvas; VPos, ViewH, W, AProgress: Single);
+var
+  Op, SX, DW, DH, DX, DY, Shift: Single;
+  Src, Dst: TRectF;
+begin
+  if (Canvas = nil) or (FAnimBmp = nil) or (FAnimBmp.Width < 1) or (FAnimBmp.Height < 1) then
+    Exit;
+  if AProgress < 0 then
+    AProgress := 0
+  else if AProgress > 1 then
+    AProgress := 1;
+  Src := TRectF.Create(0, 0, FAnimBmp.Width, FAnimBmp.Height);
+  Dst := TRectF.Create(0, VPos, W, VPos + ViewH);
+  Op := 1;
+  case FAnimKind of
+    paFade, paRise:
+      Op := 1 - AProgress;
+    paShift:
+      begin
+        if FAnimEnter then
+          Shift := -AProgress * W
+        else
+          Shift := AProgress * W;
+        Dst.Left := Dst.Left + Shift;
+        Dst.Right := Dst.Right + Shift;
+      end;
+    paScale:
+      begin
+        Op := 1 - AProgress;
+        SX := 1 - 0.06 * AProgress;
+        DW := W * SX;
+        DH := ViewH * SX;
+        DX := (W - DW) * 0.5;
+        DY := VPos + (ViewH - DH) * 0.5;
+        Dst := TRectF.Create(DX, DY, DX + DW, DY + DH);
+      end;
+  else
+    Exit;
+  end;
+  if Op <= 0.001 then
+    Exit;
+  Canvas.DrawBitmap(FAnimBmp, Src, Dst, Op, False);
+end;
+
+procedure TFilePanel.AnimTimerTick(Sender: TObject);
+var
+  Dur, Elapsed: Cardinal;
+  PB: TPaintBox;
+begin
+  if FDestroying or not FAnimPlaying then
+  begin
+    if Assigned(FAnimTimer) then
+      FAnimTimer.Enabled := False;
+    Exit;
+  end;
+  if FAnimKind in [paShift, paScale] then
+    Dur := 140
+  else
+    Dur := 120;
+  Elapsed := GetTickCount - FAnimTick;
+  PB := CurrentPaintBox;
+  if Elapsed >= Dur then
+  begin
+    StopPanelAnim;
+    if Assigned(PB) then
+      PB.Repaint;
+    Exit;
+  end;
+  if Assigned(PB) then
+    PB.Repaint;
+end;
+
+procedure TFilePanel.StopWheelGlide;
+begin
+  FWheelVel := 0;
+  if Assigned(FWheelTimer) then
+    FWheelTimer.Enabled := False;
+end;
+
+function TFilePanel.WheelGlideHeld: Boolean;
+begin
+  Result := FBandActive or FMarkActive or GFileDrag.Active or
+    (Assigned(FSelectionManager) and FSelectionManager.IsDragging);
+end;
+
+procedure TFilePanel.WheelTimerTick(Sender: TObject);
+var
+  SB: TVertScrollBox;
+  MaxY, Y: Single;
+  Arrived: Boolean;
+
+  function Approach(var AValue: Single; const ATarget: Single): Boolean;
+  begin
+    AValue := AValue + (ATarget - AValue) * WHEEL_APPROACH;
+    if Abs(ATarget - AValue) < 0.5 then
+    begin
+      AValue := ATarget;
+      Result := True;
+    end
+    else
+      Result := False;
+  end;
+
+begin
+  SB := CurrentScrollBox;
+  if FDestroying or (SB = nil) or not Assigned(FWheelTimer) or WheelGlideHeld then
+  begin
+    StopWheelGlide;
+    Exit;
+  end;
+  MaxY := SB.ContentBounds.Height - SB.Height;
+  if MaxY < 1 then
+  begin
+    StopWheelGlide;
+    Exit;
+  end;
+  FWheelVel := FWheelVel * WHEEL_FRICTION;
+  if Abs(FWheelVel) < 0.12 then
+    FWheelVel := 0;
+  FWheelTarget := FWheelTarget + FWheelVel;
+  if FWheelTarget > MaxY then
+  begin
+    FWheelTarget := MaxY;
+    FWheelVel := 0;
+  end
+  else if FWheelTarget < 0 then
+  begin
+    FWheelTarget := 0;
+    FWheelVel := 0;
+  end;
+  Y := SB.ViewportPosition.Y;
+  Arrived := Approach(Y, FWheelTarget);
+  if Abs(SB.ViewportPosition.Y - Y) >= 0.05 then
+  begin
+    FWheelApplying := True;
+    try
+      SB.ViewportPosition := TPointF.Create(SB.ViewportPosition.X, Y);
+    finally
+      FWheelApplying := False;
+    end;
+  end;
+  if Arrived and (FWheelVel = 0) then
+    FWheelTimer.Enabled := False;
+end;
+
 procedure TFilePanel.PaintBoxPaint(Sender: TObject; Canvas: TCanvas);
 var
   I, StartIdx, EndIdx: Integer;
   RH, TS, Cols: Integer;
-  VPos, ViewH, W: Single;
+  VPos, ViewH, W, AnimT: Single;
+  SavedMx: TMatrix;
   SB: TVertScrollBox;
   Entry: TFileEntry;
   IsSelected, IsCursor: Boolean;
@@ -8674,8 +9033,27 @@ begin
   EffectiveRight := W - SCROLLBAR_RESERVE;
 
   FParentRetryRect := TRectF.Empty;
+  AnimT := 0;
+  SavedMx := TMatrix.Identity;
   Canvas.BeginScene;
   try
+    SavedMx := Canvas.Matrix;
+    if FAnimCapture then
+      Canvas.SetMatrix(TMatrix.CreateTranslation(0, -VPos) * SavedMx)
+    else if FAnimPlaying and (FAnimBmp <> nil) then
+    begin
+      AnimT := AnimProgress;
+      case FAnimKind of
+        paShift:
+          if FAnimEnter then
+            Canvas.SetMatrix(TMatrix.CreateTranslation((1 - AnimT) * W, 0) * SavedMx)
+          else
+            Canvas.SetMatrix(TMatrix.CreateTranslation(-(1 - AnimT) * W, 0) * SavedMx);
+        paRise:
+          Canvas.SetMatrix(TMatrix.CreateTranslation(0, (1 - AnimT) * 14) * SavedMx);
+        paNone, paFade, paScale: ;
+      end;
+    end;
     Canvas.Fill.Color := FColors.PanelBackground;
     Canvas.FillRect(TRectF.Create(0, VPos, W, VPos + ViewH), 0, 0, [], AbsoluteOpacity);
     Canvas.Font.Family := FluentFontFamily;
@@ -8722,7 +9100,7 @@ begin
         if HasParent and (I = 0) then
         begin
           var IconRect := TRectF.Create(R.Left + 6, IconTop, R.Left + 6 + DetailsIconSize, IconTop + DetailsIconSize);
-          Canvas.Font.Family := 'Segoe Fluent Icons';
+          Canvas.Font.Family := FluentIconFamily;
           Canvas.FillText(IconRect, '', False, 1, [], TTextAlign.Center, TTextAlign.Center);
           Canvas.Font.Family := FluentFontFamily;
           var NameRight := NameR;
@@ -8862,7 +9240,7 @@ begin
         if HasParent and (I = 0) then
         begin
           var ThumbRect := TRectF.Create(R.Left + 6, R.Top + 6, R.Right - 6, R.Top + TS - 6);
-          Canvas.Font.Family := 'Segoe Fluent Icons';
+          Canvas.Font.Family := FluentIconFamily;
           Canvas.FillText(ThumbRect, '', False, 1, [], TTextAlign.Center, TTextAlign.Center);
           Canvas.Font.Family := 'Segoe UI';
           var Line1Rect := TRectF.Create(R.Left + 6, R.Top + TS, R.Right - 6, R.Bottom - 4);
@@ -9028,6 +9406,13 @@ begin
         (Assigned(GlobalFolderSizes) and GlobalFolderSizes.HasWork)) then
       FThumbTimer.Enabled := True;
   finally
+    if FAnimPlaying and (FAnimBmp <> nil) and not FAnimCapture then
+    begin
+      Canvas.SetMatrix(SavedMx);
+      DrawFolderAnimOverlay(Canvas, VPos, ViewH, W, AnimT);
+    end
+    else
+      Canvas.SetMatrix(SavedMx);
     Canvas.EndScene;
   end;
 end;
@@ -9305,6 +9690,7 @@ begin
         FPendingClick := False;
         FDragReady := False;
         CancelLongClick;
+        StopWheelGlide;
       end;
       if FBandActive then
       begin
@@ -9869,6 +10255,7 @@ var
   I: Integer;
 begin
   FMarkActive := True;
+  StopWheelGlide;
   FPendingRightSelect := False;
   FDragReady := False;
   CancelLongClick;
@@ -11221,14 +11608,9 @@ begin
   SB := CurrentScrollBox;
   if SB = nil then Exit;
 
-  if not (ssCtrl in Shift) then
-  begin
-    FLockScroll := False;
-    Inc(FLockGen);
-  end;
-
   if ssCtrl in Shift then
   begin
+    StopWheelGlide;
     var CurZoom := ZoomPercent;
     var ZMin := MIN_ZOOM;
     var ZMax := MAX_ZOOM;
@@ -11245,12 +11627,44 @@ begin
     KeepFocusVisible;
     Handled := True;
   end
+  else if WheelGlideHeld then
+  begin
+    StopWheelGlide;
+    Handled := True;
+  end
   else
   begin
-    SB.ViewportPosition := TPointF.Create(
-      SB.ViewportPosition.X,
-      Max(0.0, Min(SB.ViewportPosition.Y - WheelDelta, SB.ContentBounds.Height - SB.Height))
-    );
+    var MaxY := SB.ContentBounds.Height - SB.Height;
+    if MaxY < 1 then
+    begin
+      StopWheelGlide;
+      Handled := True;
+      Exit;
+    end;
+    FLockScroll := False;
+    Inc(FLockGen);
+    if not Assigned(FWheelTimer) or not FWheelTimer.Enabled then
+    begin
+      FWheelTarget := SB.ViewportPosition.Y;
+      FWheelVel := 0;
+    end;
+    var Step := WheelDelta * WHEEL_SCALE;
+    FWheelTarget := FWheelTarget - Step;
+    FWheelVel := FWheelVel - Step * WHEEL_VEL_KICK;
+    if FWheelTarget > MaxY then
+    begin
+      FWheelTarget := MaxY;
+      FWheelVel := 0;
+    end
+    else if FWheelTarget < 0 then
+    begin
+      FWheelTarget := 0;
+      FWheelVel := 0;
+    end;
+    if Assigned(FWheelTimer) and
+       ((Abs(FWheelVel) >= 0.12) or
+        (Abs(FWheelTarget - SB.ViewportPosition.Y) >= 0.5)) then
+      FWheelTimer.Enabled := True;
     Handled := True;
   end;
 end;
@@ -13030,6 +13444,7 @@ begin
   if Length(FDragPaths) = 0 then
     Exit;
   GFileDrag.Active := True;
+  StopWheelGlide;
   GFileDrag.OleExport := False;
   GFileDrag.Consumed := False;
   GFileDrag.Source := Self;
@@ -14444,9 +14859,10 @@ begin
   if not Assigned(Tab.Watcher) then
   begin
     Tab.Watcher := TDirWatcher.Create;
-    Tab.Watcher.OnChange := HandleDirChange;
     FTabs[AIndex] := Tab;
   end;
+  Tab.Watcher.OnChange := HandleDirChange;
+  Tab.Watcher.OnLost := HandleDirWatchLost;
   Watch := Tab.Path;
   { Пока тип тома не известен, не вызывать Exists по пути: это может быть сеть. }
   if Known and SplitArchivePath(Tab.Path, Arc, Inner) then
@@ -14481,40 +14897,52 @@ begin
     WatchTab(I);
 end;
 
-procedure TFilePanel.HandleDirChange(const APath: string);
+procedure TFilePanel.HandleDirWatchLost(Sender: TObject);
 begin
-  if FDestroying then
+  if FDestroying or not FWatchEnabled then
     Exit;
-  FDirChangePath := APath;
+  ArmWatchRetry;
+end;
+
+procedure TFilePanel.HandleDirChange(const APath: string);
+var
+  Path: string;
+begin
+  if FDestroying or (FDirChangePaths = nil) then
+    Exit;
+  Path := ExcludeTrailingPathDelimiter(APath);
+  if Path = '' then
+    Exit;
+  FDirChangePaths.Add(Path);
   if not Assigned(FDirChangeTimer) then
   begin
     if not IsArchiveBusy then
       DirChangeTimerTick(nil);
     Exit;
   end;
-  FDirChangeTimer.Enabled := False;
-  if IsArchiveBusy then
-    FDirChangeTimer.Interval := 250
-  else
-    FDirChangeTimer.Interval := 800;
+  { Срок не сдвигается: поток записей от программы иначе не даёт списку обновиться. }
+  if FDirChangeTimer.Enabled then
+    Exit;
+  FDirChangeTimer.Interval := 200;
   FDirChangeTimer.Enabled := True;
 end;
 
 procedure TFilePanel.DirChangeTimerTick(Sender: TObject);
 var
-  I: Integer;
+  I, P: Integer;
+  Paths: TArray<string>;
+  Done: TArray<Boolean>;
   RefreshActive, Known, Remote, DoRefresh, GoParent: Boolean;
   APath, Cur, Arc, Inner: string;
 begin
   if Assigned(FDirChangeTimer) then
   begin
     FDirChangeTimer.Enabled := False;
-    FDirChangeTimer.Interval := 800;
+    FDirChangeTimer.Interval := 200;
   end;
-  if FDestroying then
+  if FDestroying or (FDirChangePaths = nil) then
     Exit;
-  APath := FDirChangePath;
-  if APath = '' then
+  if FDirChangePaths.Count = 0 then
     Exit;
   if IsArchiveBusy then
   begin
@@ -14527,62 +14955,77 @@ begin
     Exit;
   end;
 
-  RefreshActive := False;
-  if (FActiveTabIndex >= 0) and (FActiveTabIndex < FTabs.Count) and
-     TabMatchesWatch(FTabs[FActiveTabIndex].Path, APath) and
-     not FTabs[FActiveTabIndex].SearchView then
-  begin
-    Known := DriveTouchKnown(FTabs[FActiveTabIndex].Path, Remote);
-    if not (Known and Remote) then
-      RefreshActive := True;
-  end;
+  SetLength(Paths, FDirChangePaths.Count);
+  for P := 0 to FDirChangePaths.Count - 1 do
+    Paths[P] := FDirChangePaths[P];
+  FDirChangePaths.Clear;
+  SetLength(Done, FTabs.Count);
 
-  if RefreshActive then
+  for P := 0 to High(Paths) do
   begin
-    Cur := GetCurrentPathImpl;
-    DoRefresh := True;
-    GoParent := False;
-    if not SplitArchivePath(Cur, Arc, Inner) then
+    APath := Paths[P];
+    RefreshActive := False;
+    if (FActiveTabIndex >= 0) and (FActiveTabIndex < Length(Done)) and
+       (FActiveTabIndex < FTabs.Count) and not Done[FActiveTabIndex] and
+       TabMatchesWatch(FTabs[FActiveTabIndex].Path, APath) and
+       not FTabs[FActiveTabIndex].SearchView then
     begin
-      Known := DriveTouchKnown(Cur, Remote);
-      if Known and Remote then
-        DoRefresh := False
-      else if Known and (Cur <> '') and not TDirectory.Exists(Cur) and
-              not IsVirtualShellPath(Cur) and not IsBrowsablePath(Cur) then
+      Known := DriveTouchKnown(FTabs[FActiveTabIndex].Path, Remote);
+      if not (Known and Remote) then
+        RefreshActive := True;
+    end;
+
+    if RefreshActive then
+    begin
+      Done[FActiveTabIndex] := True;
+      Cur := GetCurrentPathImpl;
+      DoRefresh := True;
+      GoParent := False;
+      if not SplitArchivePath(Cur, Arc, Inner) then
       begin
-        DoRefresh := False;
-        GoParent := True;
+        Known := DriveTouchKnown(Cur, Remote);
+        if Known and Remote then
+          DoRefresh := False
+        else if Known and (Cur <> '') and not TDirectory.Exists(Cur) and
+                not IsVirtualShellPath(Cur) and not IsBrowsablePath(Cur) then
+        begin
+          DoRefresh := False;
+          GoParent := True;
+        end;
+      end;
+      if GoParent then
+        NavigateToParent
+      else if DoRefresh then
+      begin
+        FKeepLiveNext := True;
+        FHoldScrollNext := True;
+        LockScrollPosition;
+        Refresh('', True);
       end;
     end;
-    if GoParent then
-      NavigateToParent
-    else if DoRefresh then
+
+    for I := 0 to High(Done) do
     begin
+      if I >= FTabs.Count then
+        Break;
+      if (I = FActiveTabIndex) or Done[I] then
+        Continue;
+      if not TabMatchesWatch(FTabs[I].Path, APath) then
+        Continue;
+      if FTabs[I].SearchView then
+        Continue;
+      Known := DriveTouchKnown(FTabs[I].Path, Remote);
+      if Known and Remote then
+        Continue;
+      Done[I] := True;
+      CaptureTabSelection(I, FKeepSelPaths, FKeepSelFocus);
+      if FKeepSelFocus = '' then
+        FKeepSelFocus := FTabs[I].CursorPath;
       FKeepLiveNext := True;
       FHoldScrollNext := True;
       LockScrollPosition;
-      Refresh('', True);
+      StartDirLoadAt(I, FTabs[I].Path, '', True);
     end;
-  end;
-
-  for I := 0 to FTabs.Count - 1 do
-  begin
-    if I = FActiveTabIndex then
-      Continue;
-    if not TabMatchesWatch(FTabs[I].Path, APath) then
-      Continue;
-    if FTabs[I].SearchView then
-      Continue;
-    Known := DriveTouchKnown(FTabs[I].Path, Remote);
-    if Known and Remote then
-      Continue;
-    CaptureTabSelection(I, FKeepSelPaths, FKeepSelFocus);
-    if FKeepSelFocus = '' then
-      FKeepSelFocus := FTabs[I].CursorPath;
-    FKeepLiveNext := True;
-    FHoldScrollNext := True;
-    LockScrollPosition;
-    StartDirLoadAt(I, FTabs[I].Path, '', True);
   end;
 end;
 
@@ -14772,6 +15215,8 @@ begin
     end;
     if TargetIdx = FActiveTabIndex then
     begin
+      if FAnimHold then
+        StopPanelAnim;
       if ASelectPath <> '' then
       begin
         FFilterReady := False;
@@ -14820,6 +15265,7 @@ begin
 
   if Active then
   begin
+    PlayFolderAnim;
     ApplyCursorAfterLoad(List, ASelectPath, AKeepSel);
     if FNameFilter <> '' then
       CommitNameFilter(False)

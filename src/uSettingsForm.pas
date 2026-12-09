@@ -66,6 +66,7 @@ type
     FCbUpdAuto, FCbUpdStable, FCbUpdTest: TFluentCheckRow;
     FBtnUpdCheck: TFluentButton;
     FCbOpQuiet, FCbOpExplorer, FCbOpVibe: TFluentCheckRow;
+    FCbAnimNone, FCbAnimFade, FCbAnimShift, FCbAnimScale, FCbAnimRise: TFluentCheckRow;
     FCbTabIcons, FCbEqualTabs: TFluentCheckRow;
     FCbDockLeft, FCbDockCenter, FCbDockFree, FCbDockSeps: TFluentCheckRow;
     FLangCard: TRectangle;
@@ -118,6 +119,7 @@ type
     procedure OptionChanged(Sender: TObject);
     procedure DockAlignClick(Sender: TObject);
     procedure FileOpModeClick(Sender: TObject);
+    procedure AnimClick(Sender: TObject);
     procedure MouseModeClick(Sender: TObject);
     procedure UpdateChannelClick(Sender: TObject);
     procedure UpdateCheckClick(Sender: TObject);
@@ -1018,6 +1020,15 @@ begin
   FCbSingleInstance := AddCheck(Card, 'set.beh.single', FSettings.SingleInstance, OptionChanged);
   FCbAutoStart := AddCheck(Card, 'set.beh.autorun', FSettings.AutoStart, OptionChanged);
 
+  Card := AddCard(FPages[0], 'set.card.anim');
+  Card.Height := 22 + 5 * 36 + 16;
+  { Снизу вверх: «Нет» оказывается под заголовком. }
+  FCbAnimRise := AddCheck(Card, 'set.anim.rise', FSettings.PanelAnim = paRise, AnimClick);
+  FCbAnimScale := AddCheck(Card, 'set.anim.scale', FSettings.PanelAnim = paScale, AnimClick);
+  FCbAnimShift := AddCheck(Card, 'set.anim.shift', FSettings.PanelAnim = paShift, AnimClick);
+  FCbAnimFade := AddCheck(Card, 'set.anim.fade', FSettings.PanelAnim = paFade, AnimClick);
+  FCbAnimNone := AddCheck(Card, 'set.anim.none', FSettings.PanelAnim = paNone, AnimClick);
+
   Card := AddCard(FPages[0], 'set.card.tabs');
   Card.Height := 22 + 2 * 36 + 16;
   FCbEqualTabs := AddCheck(Card, 'set.tabs.equal', FSettings.EqualTabWidth, OptionChanged);
@@ -1336,6 +1347,16 @@ begin
     FSettings.FileOpMode := fomExplorer
   else
     FSettings.FileOpMode := fomVibe;
+  if FCbAnimRise.Checked then
+    FSettings.PanelAnim := paRise
+  else if FCbAnimScale.Checked then
+    FSettings.PanelAnim := paScale
+  else if FCbAnimShift.Checked then
+    FSettings.PanelAnim := paShift
+  else if FCbAnimFade.Checked then
+    FSettings.PanelAnim := paFade
+  else
+    FSettings.PanelAnim := paNone;
 end;
 
 procedure TSettingsForm.LockUpdateOrder;
@@ -1517,6 +1538,16 @@ begin
     FCbOpExplorer.Checked := False;
     FCbOpVibe.Checked := True;
   end;
+  OptionChanged(Sender);
+end;
+
+procedure TSettingsForm.AnimClick(Sender: TObject);
+begin
+  FCbAnimNone.Checked := Sender = FCbAnimNone;
+  FCbAnimFade.Checked := Sender = FCbAnimFade;
+  FCbAnimShift.Checked := Sender = FCbAnimShift;
+  FCbAnimScale.Checked := Sender = FCbAnimScale;
+  FCbAnimRise.Checked := Sender = FCbAnimRise;
   OptionChanged(Sender);
 end;
 

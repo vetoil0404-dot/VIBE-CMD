@@ -360,7 +360,7 @@ begin
   Result := TTextLayoutManager.DefaultTextLayout.Create;
   Result.BeginUpdate;
   try
-    Result.Font.Family := FluentFontFamily;
+    Result.Font.Family := FluentFontFamily + ', Segoe UI Emoji';
     Result.Font.Size := FFontSize;
     Result.Color := FTextColor;
     Result.WordWrap := False;

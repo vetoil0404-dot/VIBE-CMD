@@ -14,12 +14,14 @@ uses
 type
   TArchiveKind = (akNone, akZip, akTar, akGz, akTgz, akSevenZ, akRar, akOther);
 
-  TArcConflict = (acOverwrite, acSkip, acRename, acCancel);
+  TArcConflict = (acOverwrite, acSkip, acRename, acCancel, acRenameExisting,
+    acEnter);
 
   TArcProgressProc = reference to procedure(const AName: string; ADelta, AFileSize: Int64);
   TArcWaitProc = reference to procedure;
   TArcConflictProc = reference to function(const ASrc, ADst: string;
-    ASrcSize, ADstSize: Int64; ASrcTime, ADstTime: TDateTime): TArcConflict;
+    ASrcSize, ADstSize: Int64; ASrcTime, ADstTime: TDateTime;
+    ADestIsDir: Boolean): TArcConflict;
 
   TArcItem = record
     Path: string;
@@ -2114,7 +2116,7 @@ begin
   Dir := ExtractFilePath(APath);
   Name := ChangeFileExt(ExtractFileName(APath), '');
   Ext := ExtractFileExt(APath);
-  I := 2;
+  I := 1;
   repeat
     Result := TPath.Combine(Dir, Format('%s (%d)%s', [Name, I, Ext]));
     Inc(I);
@@ -2135,7 +2137,7 @@ begin
   Leaf := ArcLeaf(AInner);
   Ext := ExtractFileExt(Leaf);
   Base := ChangeFileExt(Leaf, '');
-  I := 2;
+  I := 1;
   repeat
     Cand := ArcJoin(Parent, Format('%s (%d)%s', [Base, I, Ext]));
     Inc(I);
@@ -2148,7 +2150,7 @@ function AskConflict(const ASrc, ADst: string; ASrcSize, ADstSize: Int64;
 begin
   if not Assigned(GConf) then
     Exit(acOverwrite);
-  Result := GConf(ASrc, ADst, ASrcSize, ADstSize, ASrcTime, ADstTime);
+  Result := GConf(ASrc, ADst, ASrcSize, ADstSize, ASrcTime, ADstTime, False);
   if Result = acRename then
     ADest := UniqueDiskName(ADest);
 end;
@@ -2193,6 +2195,14 @@ begin
     acRename:
       if TFile.Exists(Result) then
         Result := UniqueDiskName(Result);
+    acRenameExisting:
+      begin
+        if TDirectory.Exists(Result) then
+          Result := ''
+        else if TFile.Exists(Result) and
+           not RenameFile(Result, UniqueDiskName(Result)) then
+          Result := '';
+      end;
   end;
 end;
 
@@ -2474,6 +2484,64 @@ begin
   RebuildZipCore(AZip, ADrop, FromA, ToA);
 end;
 
+function ZipRenameInnerOpen(Zip: TZipFile; const AFrom, ATo: string): Boolean;
+var
+  I: Integer;
+  Stm: TStream;
+  Hdr: TZipHeader;
+  FromN, ToN: string;
+  Size: Int64;
+begin
+  Result := False;
+  FromN := ArcNorm(AFrom);
+  ToN := ArcSafeRel(ATo);
+  if (FromN = '') or (ToN = '') or SameText(FromN, ArcNorm(ToN)) then
+    Exit;
+  I := ZipIndexOf(Zip, FromN);
+  if I < 0 then
+    Exit;
+  Size := Zip.FileInfo[I].UncompressedSize64;
+  Zip.Read(I, Stm, Hdr);
+  try
+    CopyStreamToZip(Zip, Stm, ToN, Size);
+  finally
+    Stm.Free;
+  end;
+  I := ZipIndexOf(Zip, FromN);
+  if I >= 0 then
+    Zip.Delete(I);
+  Result := True;
+end;
+
+function ZipCloneEntry(const ASrcZip, AFrom, ATo: string; Dst: TZipFile): Boolean;
+var
+  Src: TZipFile;
+  I: Integer;
+  Stm: TStream;
+  Hdr: TZipHeader;
+  FromN: string;
+begin
+  Result := False;
+  FromN := ArcNorm(AFrom);
+  if (ASrcZip = '') or (FromN = '') or not TFile.Exists(ASrcZip) then
+    Exit;
+  Src := OpenZip(ASrcZip, False, False);
+  try
+    I := ZipIndexOf(Src, FromN);
+    if I < 0 then
+      Exit;
+    Src.Read(I, Stm, Hdr);
+    try
+      CopyStreamToZip(Dst, Stm, ATo, Src.FileInfo[I].UncompressedSize64);
+    finally
+      Stm.Free;
+    end;
+    Result := True;
+  finally
+    Src.Free;
+  end;
+end;
+
 procedure ZipDeleteInnerOpen(Zip: TZipFile; const AInner: string);
 var
   Prefix, Have: string;
@@ -2533,7 +2601,11 @@ begin
 end;
 
 function InnerConflictName(const AItems: TArray<TArcItem>; const ASrcHint, ADestInner: string;
-  ASrcSize: Int64; ASrcTime: TDateTime; const AAskPath: string): string; forward;
+  ASrcSize: Int64; ASrcTime: TDateTime; const AAskPath: string;
+  out ARenameOldTo: string; out AEnter: Boolean): string; forward;
+
+procedure AddDiskTreeMerge(Zip: TZipFile; const ADir, AZipPrefix, AOrigZip, AAskDir: string;
+  const AItems: TArray<TArcItem>; AInPlace: Boolean); forward;
 
 procedure CopyZipEntries(Src, Dst: TZipFile);
 var
@@ -2566,9 +2638,10 @@ end;
 procedure AddDiskSourcesToZip(Zip: TZipFile; const ASources: TArray<string>;
   const AItems: TArray<TArcItem>; ACheckConflict: Boolean; const AAskDir: string);
 var
-  Src, Root, Use, Ask: string;
+  Src, Root, Use, Ask, OldAs: string;
   Sz: Int64;
   Mt: TDateTime;
+  Enter: Boolean;
 begin
   for Src in ASources do
   begin
@@ -2577,14 +2650,29 @@ begin
     begin
       Root := ExtractFileName(ExcludeTrailingPathDelimiter(Src));
       Use := Root;
+      Enter := False;
       if ACheckConflict then
       begin
         Ask := '';
         if AAskDir <> '' then
           Ask := TPath.Combine(ExcludeTrailingPathDelimiter(AAskDir), Root);
-        Use := InnerConflictName(AItems, Src, Root, 0, 0, Ask);
+        Use := InnerConflictName(AItems, Src, Root, 0, 0, Ask, OldAs, Enter);
         if Use = '' then
           Continue;
+        if Enter then
+        begin
+          try
+            Zip.AddDirectory('', Use + '/');
+          except
+          end;
+          AddDiskTreeMerge(Zip, Src, Use, AAskDir, AAskDir, AItems, False);
+          Continue;
+        end;
+        if OldAs <> '' then
+        begin
+          if not ZipCloneEntry(AAskDir, Use, OldAs, Zip) then
+            Continue;
+        end;
         ZipDeleteInnerOpen(Zip, Use);
       end;
       try
@@ -2597,6 +2685,7 @@ begin
     begin
       Root := ExtractFileName(Src);
       Use := Root;
+      Enter := False;
       if ACheckConflict then
       begin
         Sz := 0;
@@ -2609,9 +2698,14 @@ begin
         Ask := '';
         if AAskDir <> '' then
           Ask := TPath.Combine(ExcludeTrailingPathDelimiter(AAskDir), Root);
-        Use := InnerConflictName(AItems, Src, Root, Sz, Mt, Ask);
-        if Use = '' then
+        Use := InnerConflictName(AItems, Src, Root, Sz, Mt, Ask, OldAs, Enter);
+        if (Use = '') or Enter then
           Continue;
+        if OldAs <> '' then
+        begin
+          if not ZipCloneEntry(AAskDir, Use, OldAs, Zip) then
+            Continue;
+        end;
         ZipDeleteInnerOpen(Zip, Use);
       end;
       AddDiskFileToZip(Zip, Src, Use);
@@ -2620,13 +2714,16 @@ begin
 end;
 
 function InnerConflictName(const AItems: TArray<TArcItem>; const ASrcHint, ADestInner: string;
-  ASrcSize: Int64; ASrcTime: TDateTime; const AAskPath: string): string;
+  ASrcSize: Int64; ASrcTime: TDateTime; const AAskPath: string;
+  out ARenameOldTo: string; out AEnter: Boolean): string;
 var
   It: TArcItem;
   Choice: TArcConflict;
   Ask: string;
 begin
   Result := ADestInner;
+  ARenameOldTo := '';
+  AEnter := False;
   if not FindItem(AItems, ADestInner, It) then
     Exit;
   if not Assigned(GConf) then
@@ -2634,7 +2731,7 @@ begin
   Ask := ADestInner;
   if AAskPath <> '' then
     Ask := AAskPath;
-  Choice := GConf(ASrcHint, Ask, ASrcSize, It.Size, ASrcTime, It.Modified);
+  Choice := GConf(ASrcHint, Ask, ASrcSize, It.Size, ASrcTime, It.Modified, It.IsDir);
   case Choice of
     acSkip:
       Result := '';
@@ -2642,16 +2739,172 @@ begin
       Abort;
     acRename:
       Result := UniqueInnerName(AItems, ADestInner);
+    acRenameExisting:
+      if It.IsDir then
+        Result := ''
+      else
+        ARenameOldTo := UniqueInnerName(AItems, ADestInner);
+    acEnter:
+      AEnter := True;
+  end;
+end;
+
+procedure AddDiskTreeMerge(Zip: TZipFile; const ADir, AZipPrefix, AOrigZip, AAskDir: string;
+  const AItems: TArray<TArcItem>; AInPlace: Boolean);
+var
+  S, Child, Use, OldAs: string;
+  Enter: Boolean;
+  Sz: Int64;
+  Mt: TDateTime;
+
+  function NameTaken(const AInner: string): Boolean;
+  var
+    It: TArcItem;
+    I: Integer;
+    Have: string;
+  begin
+    if (ZipIndexOf(Zip, AInner) >= 0) or FindItem(AItems, AInner, It) then
+      Exit(True);
+    for I := 0 to Zip.FileCount - 1 do
+    begin
+      Have := ArcNorm(Zip.FileName[I]);
+      if StartsText(AInner + '/', Have) then
+        Exit(True);
+    end;
+    Result := False;
+  end;
+
+  function FreshName(const AInner: string): string;
+  var
+    Parent, Leaf, Ext, Base, Cand: string;
+    N: Integer;
+  begin
+    Parent := ArcParent(AInner);
+    Leaf := ArcLeaf(AInner);
+    Ext := ExtractFileExt(Leaf);
+    Base := ChangeFileExt(Leaf, '');
+    N := 1;
+    repeat
+      Cand := ArcJoin(Parent, Format('%s (%d)%s', [Base, N, Ext]));
+      Inc(N);
+    until not NameTaken(Cand);
+    Result := Cand;
+  end;
+
+  function AskFor(const AInner: string): string;
+  begin
+    Result := '';
+    if AAskDir = '' then
+      Exit;
+    Result := TPath.Combine(ExcludeTrailingPathDelimiter(AAskDir),
+      StringReplace(AInner, '/', '\', [rfReplaceAll]));
+  end;
+
+  procedure MarkDir(const AInner: string);
+  begin
+    try
+      Zip.AddDirectory('', AInner + '/');
+    except
+    end;
+  end;
+
+  function KeepAside(const AInner, AOldAs: string): Boolean;
+  begin
+    if AInPlace then
+      Result := ZipRenameInnerOpen(Zip, AInner, AOldAs)
+    else
+    begin
+      Result := ZipCloneEntry(AOrigZip, AInner, AOldAs, Zip);
+      if Result then
+        ZipDeleteInnerOpen(Zip, AInner);
+    end;
+  end;
+
+begin
+  for S in TDirectory.GetFiles(ADir) do
+  begin
+    ArcCheckWait;
+    Child := ArcJoin(AZipPrefix, ExtractFileName(S));
+    if not NameTaken(Child) then
+    begin
+      AddDiskFileToZip(Zip, S, Child);
+      Continue;
+    end;
+    Sz := 0;
+    Mt := 0;
+    try
+      Sz := TFile.GetSize(S);
+      Mt := TFile.GetLastWriteTime(S);
+    except
+    end;
+    Use := InnerConflictName(AItems, S, Child, Sz, Mt, AskFor(Child), OldAs, Enter);
+    if (Use = '') or Enter then
+      Continue;
+    if OldAs <> '' then
+    begin
+      if NameTaken(OldAs) then
+        OldAs := FreshName(Child);
+      if not KeepAside(Child, OldAs) then
+        Continue;
+      Use := Child;
+    end
+    else if Use <> Child then
+    begin
+      if NameTaken(Use) then
+        Use := FreshName(Child);
+    end
+    else
+      ZipDeleteInnerOpen(Zip, Child);
+    AddDiskFileToZip(Zip, S, Use);
+  end;
+
+  for S in TDirectory.GetDirectories(ADir) do
+  begin
+    ArcCheckWait;
+    Child := ArcJoin(AZipPrefix, ExtractFileName(ExcludeTrailingPathDelimiter(S)));
+    if not NameTaken(Child) then
+    begin
+      MarkDir(Child);
+      AddDiskTreeToZip(Zip, S, Child);
+      Continue;
+    end;
+    Use := InnerConflictName(AItems, S, Child, 0, 0, AskFor(Child), OldAs, Enter);
+    if Use = '' then
+      Continue;
+    if Enter then
+    begin
+      MarkDir(Child);
+      AddDiskTreeMerge(Zip, S, Child, AOrigZip, AAskDir, AItems, AInPlace);
+      Continue;
+    end;
+    if OldAs <> '' then
+    begin
+      if NameTaken(OldAs) then
+        OldAs := FreshName(Child);
+      if not KeepAside(Child, OldAs) then
+        Continue;
+      Use := Child;
+    end
+    else if Use <> Child then
+    begin
+      if NameTaken(Use) then
+        Use := FreshName(Child);
+    end
+    else
+      ZipDeleteInnerOpen(Zip, Child);
+    MarkDir(Use);
+    AddDiskTreeToZip(Zip, S, Use);
   end;
 end;
 
 procedure AddPathToZip(const ASource, AZip, ADestInner, AAskDir: string);
 var
   Zip: TZipFile;
-  Name, Prefix, Use, Ask: string;
+  Name, Prefix, Use, Ask, OldAs: string;
   Items: TArray<TArcItem>;
   Sz: Int64;
   Mt: TDateTime;
+  Enter: Boolean;
 begin
   Name := TPath.GetFileName(ExcludeTrailingPathDelimiter(ASource));
   Prefix := ArcJoin(ADestInner, Name);
@@ -2669,22 +2922,39 @@ begin
   Ask := '';
   if AAskDir <> '' then
     Ask := TPath.Combine(ExcludeTrailingPathDelimiter(AAskDir), Name);
-  Use := InnerConflictName(Items, ASource, Prefix, Sz, Mt, Ask);
-  if Use = '' then
+  Use := InnerConflictName(Items, ASource, Prefix, Sz, Mt, Ask, OldAs, Enter);
+  if (Use = '') or (Enter and not TDirectory.Exists(ASource)) then
     Exit;
   Zip := nil;
   BeginArchiveAccess(AZip);
   try
     Zip := OpenZip(AZip, True, not TFile.Exists(AZip));
     Zip.UTF8Support := True;
-    ZipDeleteInnerOpen(Zip, Use);
-    if TDirectory.Exists(ASource) then
+    if Enter then
     begin
-      Zip.AddDirectory('', Use + '/');
-      AddDiskTreeToZip(Zip, ASource, Use);
+      try
+        Zip.AddDirectory('', Use + '/');
+      except
+      end;
+      AddDiskTreeMerge(Zip, ASource, Use, '', AAskDir, Items, True);
     end
-    else if TFile.Exists(ASource) then
-      AddDiskFileToZip(Zip, ASource, Use);
+    else
+    begin
+      if OldAs <> '' then
+      begin
+        if not ZipRenameInnerOpen(Zip, Use, OldAs) then
+          Exit;
+      end
+      else
+        ZipDeleteInnerOpen(Zip, Use);
+      if TDirectory.Exists(ASource) then
+      begin
+        Zip.AddDirectory('', Use + '/');
+        AddDiskTreeToZip(Zip, ASource, Use);
+      end
+      else if TFile.Exists(ASource) then
+        AddDiskFileToZip(Zip, ASource, Use);
+    end;
   finally
     Zip.Free;
     EndArchiveAccess(AZip);

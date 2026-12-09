@@ -23,7 +23,10 @@ uses
 const
   FluentFontFamily = 'Segoe UI';
   FluentFontDisplay = 'Segoe UI Semibold';
-  FluentIconFamily = 'Segoe Fluent Icons';
+
+var
+  { Segoe Fluent Icons, якщо шрифт встановлено, інакше Segoe MDL2 Assets. }
+  FluentIconFamily: string = 'Segoe Fluent Icons';
 
 type
   TThemeColors = record
@@ -827,6 +830,44 @@ begin
     Message.Result := DefWindowProc(FWnd, Message.Msg, Message.WParam, Message.LParam);
   end;
 end;
+
+function IconFontInstalled(const AFace: string): Boolean;
+var
+  DC: HDC;
+  Font, Old: HFONT;
+  Buf: array[0..LF_FACESIZE] of Char;
+begin
+  Result := False;
+  if AFace = '' then
+    Exit;
+  DC := GetDC(0);
+  if DC = 0 then
+    Exit;
+  Font := CreateFont(0, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+    DEFAULT_PITCH or FF_DONTCARE, PChar(AFace));
+  if Font = 0 then
+  begin
+    ReleaseDC(0, DC);
+    Exit;
+  end;
+  Old := SelectObject(DC, Font);
+  try
+    if GetTextFace(DC, Length(Buf), Buf) > 0 then
+      Result := SameText(string(PChar(@Buf[0])), AFace);
+  finally
+    if Old <> 0 then
+      SelectObject(DC, Old);
+    DeleteObject(Font);
+    ReleaseDC(0, DC);
+  end;
+end;
+{$ENDIF}
+
+initialization
+{$IFDEF MSWINDOWS}
+  if not IconFontInstalled('Segoe Fluent Icons') then
+    FluentIconFamily := 'Segoe MDL2 Assets';
 {$ENDIF}
 
 end.

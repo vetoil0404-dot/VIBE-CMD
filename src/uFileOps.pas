@@ -101,7 +101,7 @@ procedure ArchivePathsSync(const ASources: TArray<string>; const AZipFile: strin
 procedure ArchiveInnerToZipFile(const ASrcPath, ADestZip: string);
 procedure DeletePathSync(const APath: string; APermanent: Boolean = False);
 function TrySilentDiskDelete(const APath: string; APermanent: Boolean;
-  out ACode: Cardinal): Boolean;
+  out ACode: Cardinal; const AProgress: TProc<UInt64, UInt64> = nil): Boolean;
 function DiskDeleteTarget(const APath: string): Boolean;
 function DeleteTargetRemains(const APath: string): Boolean;
 function AfterSilentDiskDelete(const APath: string; APermanent: Boolean;
@@ -520,8 +520,9 @@ begin
   if ATo <> '' then
     ToStr := ExcludeTrailingPathDelimiter(ATo) + #0#0;
   FillChar(Op, SizeOf(Op), 0);
-  { Проводник: 0, диалог не выключает наше окно. Тихий и V!be держат владельца. }
-  if GFileOpMode = fomExplorer then
+  { Тихий FOF_SILENT без владельца: чужой hwnd на время SHFileOperation
+    замораживает окно прогресса. Проводник оставляет своё окно. }
+  if (AFlags and FOF_SILENT) <> 0 then
     Op.Wnd := 0
   else
     Op.Wnd := HWND(GFileOpWnd);
@@ -726,15 +727,231 @@ begin
     Result := L('ops.delfail');
 end;
 
+{$IFDEF MSWINDOWS}
+type
+  TComDelete = (cdSkip, cdGone, cdFail);
+
+  TDeleteProgressSink = class(TInterfacedObject, IFileOperationProgressSink)
+  private
+    FOnProgress: TProc<UInt64, UInt64>;
+  public
+    constructor Create(const AOnProgress: TProc<UInt64, UInt64>);
+    function StartOperations: HResult; stdcall;
+    function FinishOperations(hrResult: HResult): HResult; stdcall;
+    function PreRenameItem(dwFlags: DWORD; const psiItem: IShellItem;
+      pszNewName: LPCWSTR): HResult; stdcall;
+    function PostRenameItem(dwFlags: DWORD; const psiItem: IShellItem;
+      pszNewName: LPCWSTR; hrRename: HResult;
+      const psiNewlyCreated: IShellItem): HResult; stdcall;
+    function PreMoveItem(dwFlags: DWORD; const psiItem: IShellItem;
+      const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR): HResult; stdcall;
+    function PostMoveItem(dwFlags: DWORD; const psiItem: IShellItem;
+      const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR;
+      hrMove: HResult; const psiNewlyCreated: IShellItem): HResult; stdcall;
+    function PreCopyItem(dwFlags: DWORD; const psiItem: IShellItem;
+      const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR): HResult; stdcall;
+    function PostCopyItem(dwFlags: DWORD; const psiItem: IShellItem;
+      const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR;
+      hrCopy: HResult; const psiNewlyCreated: IShellItem): HResult; stdcall;
+    function PreDeleteItem(dwFlags: DWORD; const psiItem: IShellItem): HResult; stdcall;
+    function PostDeleteItem(dwFlags: DWORD; const psiItem: IShellItem;
+      hrDelete: HResult; const psiNewlyCreated: IShellItem): HResult; stdcall;
+    function PreNewItem(dwFlags: DWORD; const psiDestinationFolder: IShellItem;
+      pszNewName: LPCWSTR): HResult; stdcall;
+    function PostNewItem(dwFlags: DWORD; const psiDestinationFolder: IShellItem;
+      pszNewName: LPCWSTR; pszTemplateName: LPCWSTR; dwFileAttributes: DWORD;
+      hrNew: HResult; const psiNewItem: IShellItem): HResult; stdcall;
+    function UpdateProgress(iWorkTotal, iWorkSoFar: UINT): HResult; stdcall;
+    function ResetTimer: HResult; stdcall;
+    function PauseTimer: HResult; stdcall;
+    function ResumeTimer: HResult; stdcall;
+  end;
+
+constructor TDeleteProgressSink.Create(const AOnProgress: TProc<UInt64, UInt64>);
+begin
+  inherited Create;
+  FOnProgress := AOnProgress;
+end;
+
+function TDeleteProgressSink.StartOperations: HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.FinishOperations(hrResult: HResult): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PreRenameItem(dwFlags: DWORD; const psiItem: IShellItem;
+  pszNewName: LPCWSTR): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PostRenameItem(dwFlags: DWORD; const psiItem: IShellItem;
+  pszNewName: LPCWSTR; hrRename: HResult;
+  const psiNewlyCreated: IShellItem): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PreMoveItem(dwFlags: DWORD; const psiItem: IShellItem;
+  const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PostMoveItem(dwFlags: DWORD; const psiItem: IShellItem;
+  const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR;
+  hrMove: HResult; const psiNewlyCreated: IShellItem): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PreCopyItem(dwFlags: DWORD; const psiItem: IShellItem;
+  const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PostCopyItem(dwFlags: DWORD; const psiItem: IShellItem;
+  const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR;
+  hrCopy: HResult; const psiNewlyCreated: IShellItem): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PreDeleteItem(dwFlags: DWORD;
+  const psiItem: IShellItem): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PostDeleteItem(dwFlags: DWORD;
+  const psiItem: IShellItem; hrDelete: HResult;
+  const psiNewlyCreated: IShellItem): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PreNewItem(dwFlags: DWORD;
+  const psiDestinationFolder: IShellItem; pszNewName: LPCWSTR): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PostNewItem(dwFlags: DWORD;
+  const psiDestinationFolder: IShellItem; pszNewName, pszTemplateName: LPCWSTR;
+  dwFileAttributes: DWORD; hrNew: HResult; const psiNewItem: IShellItem): HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.UpdateProgress(iWorkTotal, iWorkSoFar: UINT): HResult;
+begin
+  if Assigned(FOnProgress) and (iWorkTotal > 0) then
+    FOnProgress(iWorkSoFar, iWorkTotal);
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.ResetTimer: HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.PauseTimer: HResult;
+begin
+  Result := S_OK;
+end;
+
+function TDeleteProgressSink.ResumeTimer: HResult;
+begin
+  Result := S_OK;
+end;
+
+function TryComSilentDelete(const APath: string; APermanent: Boolean;
+  const AProgress: TProc<UInt64, UInt64>; out ACode: Cardinal): TComDelete;
+var
+  HrInit, Hr: HRESULT;
+  NeedUninit: Boolean;
+  Op: IFileOperation;
+  Item: IShellItem;
+  Sink: IFileOperationProgressSink;
+  Flags: DWORD;
+  Cookie: DWORD;
+  Aborted: BOOL;
+begin
+  Result := cdSkip;
+  ACode := 0;
+  HrInit := CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
+  if HrInit = RPC_E_CHANGED_MODE then
+    Exit;
+  NeedUninit := HrInit = S_OK;
+  Op := nil;
+  Sink := nil;
+  Item := nil;
+  try
+    if Failed(CoCreateInstance(CLSID_FileOperation, nil, CLSCTX_ALL,
+        IFileOperation, Op)) or (Op = nil) then
+      Exit;
+    Flags := DWORD(SilentDeleteFlags(not APermanent));
+    if Failed(Op.SetOperationFlags(Flags)) then
+      Exit;
+    { Без владельца: диалог и так тихий, окно прогресса остаётся живым. }
+    Op.SetOwnerWindow(0);
+    if Failed(SHCreateItemFromParsingName(
+        PChar(ExcludeTrailingPathDelimiter(APath)), nil, IID_IShellItem, Item)) or
+       (Item = nil) then
+      Exit;
+    Sink := TDeleteProgressSink.Create(AProgress);
+    Cookie := 0;
+    if Failed(Op.Advise(Sink, Cookie)) then
+      Exit;
+    try
+      if Failed(Op.DeleteItem(Item, Sink)) then
+        Exit;
+      Hr := Op.PerformOperations;
+    finally
+      Op.Unadvise(Cookie);
+    end;
+    Aborted := False;
+    Op.GetAnyOperationsAborted(Aborted);
+    ACode := ShellWinCode(Hr);
+    if Aborted and (ACode = 0) then
+      ACode := ERROR_CANCELLED;
+    if (not Failed(Hr)) and (not Aborted) then
+      Result := cdGone
+    else
+      Result := cdFail;
+  finally
+    Sink := nil;
+    Op := nil;
+    Item := nil;
+    if NeedUninit then
+      CoUninitialize;
+  end;
+end;
+{$ENDIF}
+
 function TrySilentDiskDelete(const APath: string; APermanent: Boolean;
-  out ACode: Cardinal): Boolean;
+  out ACode: Cardinal; const AProgress: TProc<UInt64, UInt64>): Boolean;
 {$IFDEF MSWINDOWS}
 var
   Aborted: Boolean;
+  Com: TComDelete;
 {$ENDIF}
 begin
   ACode := 0;
 {$IFDEF MSWINDOWS}
+  if Assigned(AProgress) then
+  begin
+    Com := TryComSilentDelete(APath, APermanent, AProgress, ACode);
+    if Com = cdGone then
+      Exit(True);
+    if Com = cdFail then
+      Exit(False);
+  end;
   Result := ShellFileOpEx(FO_DELETE, [APath], '',
     SilentDeleteFlags(not APermanent), ACode, Aborted);
   if Aborted and (ACode = 0) then

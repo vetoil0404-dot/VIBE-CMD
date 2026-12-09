@@ -51,9 +51,13 @@ type
     FTotalTrack, FTotalFill: TRectangle;
     FFilePct, FTotalPct: TText;
     FBtnGo, FBtnPause, FBtnSkip, FBtnCancel, FBtnBg: TFluentButton;
+    FFooter: TLayout;
+    FConfirmDock: TFmxObject;
+    FRuleCombo: TFluentComboBox;
     FKeepOpen: Boolean;
     FDeleteAsked: Boolean;
     FJobId: Integer;
+    FBarSweep: Single;
 
     FConflict: TRectangle;
     FConfTitle: TText;
@@ -96,6 +100,8 @@ type
     procedure BodyResize(Sender: TObject);
     procedure ApplyNativeChrome;
     procedure Tick(Sender: TObject);
+    procedure ApplySnap(const P: TFileOpProgress);
+    procedure FlushPaint;
     procedure PaintBars(const P: TFileOpProgress);
     procedure SyncButtons(const P: TFileOpProgress);
     procedure GoClick(Sender: TObject);
@@ -118,6 +124,8 @@ type
     procedure LayoutConfirm;
     procedure ConfBodyResize(Sender: TObject);
     procedure ArchKindChanged(Sender: TObject);
+    procedure RuleChanged(Sender: TObject);
+    procedure PlaceRuleCombo(AOnConfirm: Boolean);
     procedure ConfirmYesClick(Sender: TObject);
     procedure ConfirmNoClick(Sender: TObject);
     procedure ArmClick(Sender: TObject);
@@ -227,6 +235,23 @@ end;
 procedure HubTouch;
 begin
   NotifyFileOpHubChanged;
+end;
+
+function JobShowsPill(J: TFileOpJob): Boolean; forward;
+
+procedure FileOpHubNote(AId: Integer; const ASnap: TFileOpProgress);
+var
+  J: TFileOpJob;
+begin
+  J := HubFind(AId);
+  if J = nil then
+    Exit;
+  J.Progress := ASnap;
+  GHubSpin := GHubSpin + 18;
+  if GHubSpin >= 360 then
+    GHubSpin := GHubSpin - 360;
+  if JobShowsPill(J) then
+    HubTouch;
 end;
 
 function HubHoldsSlot(J: TFileOpJob): Boolean;
@@ -375,6 +400,7 @@ begin
   if Eng = nil then
     Exit;
   Eng.OnDone := nil;
+  Eng.OnView := nil;
   Eng.OnBatchConflict := nil;
   Eng.OnConflict := nil;
   Eng.OnItemDone := nil;
@@ -469,6 +495,11 @@ begin
       HubQuietDone(JobId, AOk, AErr);
     end;
   J.Engine := Eng;
+  Eng.OnView :=
+    procedure(ASnap: TFileOpProgress)
+    begin
+      FileOpHubNote(JobId, ASnap);
+    end;
   J.Background := True;
   HubArm(J.Id, True);
 end;
@@ -690,11 +721,13 @@ end;
 
 function TotalByFiles(const P: TFileOpProgress): Boolean;
 begin
-  { Байты идут — полоса по байтам. На устройстве счётчик байтов часто молчит,
-    хотя файлы уже прошли: тогда количество, не дожидаясь конца.
-    Байтов нет совсем — количество, как ветка ниже. }
+  { Байты идут — полоса по байтам. Удаление байтов не шлёт: иначе полоса
+    стоит на нуле, пока тихая оболочка не вернётся.
+    На устройстве счётчик байтов часто молчит, хотя файлы уже прошли. }
   if P.FilesTotal <= 0 then
     Exit(False);
+  if (P.Kind = okDelete) and (P.TotalBytesDone <= 0) then
+    Exit(True);
   if P.TotalBytesDone > 0 then
     Exit(False);
   if P.MeasuredBytes <= 0 then
@@ -711,11 +744,16 @@ begin
     Result := EnsureRange(Round(100.0 * P.TotalBytesDone / P.TotalBytesTotal), 0, 100)
   else if P.FilesTotal > 0 then
     Result := EnsureRange(Round(100.0 * P.FilesDone / P.FilesTotal), 0, 100)
+  else if P.FileBytesTotal > 0 then
+    Result := EnsureRange(Round(100.0 * P.FileBytesDone / P.FileBytesTotal), 0, 100)
   else
-  begin
     Result := 0;
-    AIndet := P.Phase in [opIdle, opScan, opReady];
-  end;
+  if P.Phase in [opIdle, opScan, opReady] then
+    AIndet := True
+  else if (P.Phase = opRun) and (Result <= 0) and
+     ((P.Kind = okDelete) or
+      ((P.TotalBytesTotal <= 0) and (P.FilesTotal <= 0) and (P.FileBytesTotal <= 0))) then
+    AIndet := True;
 end;
 
 function MeasureOpLine(const AText: string): Single;
@@ -1459,6 +1497,13 @@ begin
     FDeleteAsked := True
   else
     ShowConfirm(FEngine.GetProgress);
+  FEngine.OnView :=
+    procedure(ASnap: TFileOpProgress)
+    begin
+      if FConfDead then
+        Exit;
+      ApplySnap(ASnap);
+    end;
   { Размер нужен ещё в вопросе, до кнопки «Копировать». }
   FEngine.ScanAsync;
 end;
@@ -1475,6 +1520,7 @@ begin
   if Assigned(FEngine) then
   begin
     FEngine.OnDone := nil;
+    FEngine.OnView := nil;
     FEngine.OnConflict := nil;
     FEngine.OnBatchConflict := nil;
     if Application.Terminated and FEngine.DetachWorker then
@@ -1613,8 +1659,9 @@ var
     Result.Tag := 4;
     AFill := TRectangle.Create(Self);
     AFill.Parent := Result;
-    AFill.Align := TAlignLayout.Left;
-    AFill.Width := 0;
+    AFill.Align := TAlignLayout.None;
+    AFill.Anchors := [TAnchorKind.akLeft, TAnchorKind.akTop];
+    AFill.SetBounds(0, 0, 0, 18);
     AFill.Stroke.Kind := TBrushKind.None;
     AFill.Fill.Color := FColors.SelectionColor;
     AFill.XRadius := 9;
@@ -1683,6 +1730,7 @@ begin
   FRoot.Padding.Rect := TRectF.Create(16, 12, 16, 12);
 
   Footer := TLayout.Create(Self);
+  FFooter := Footer;
   Footer.Parent := FRoot;
   Footer.Align := TAlignLayout.Bottom;
   Footer.Height := 38;
@@ -1711,6 +1759,24 @@ begin
   FBtnPause.Align := TAlignLayout.Right;
   FBtnPause.Margins.Right := 8;
 
+  FRuleCombo := TFluentComboBox.Create(Self);
+  FRuleCombo.Parent := Footer;
+  FRuleCombo.Align := TAlignLayout.Client;
+  FRuleCombo.Margins.Rect := TRectF.Create(0, 4, 8, 4);
+  FRuleCombo.DropListOnly := True;
+  FRuleCombo.MaxVisible := 6;
+  FRuleCombo.Visible := (not FQuiet) and (FEngine.Kind in [okCopy, okMove, okArchive]);
+  if FRuleCombo.Visible then
+  begin
+    FRuleCombo.Items.Add(L('op.rule.ask'));
+    FRuleCombo.Items.Add(L('op.rule.replace'));
+    FRuleCombo.Items.Add(L('op.rule.skip'));
+    FRuleCombo.Items.Add(L('op.rule.older'));
+    FRuleCombo.Items.Add(L('op.rule.renamenew'));
+    FRuleCombo.Items.Add(L('op.rule.renameold'));
+    FRuleCombo.ItemIndex := 0;
+    FRuleCombo.OnSelChange := RuleChanged;
+  end;
 
   FConflict := TRectangle.Create(Self);
   FConflict.Parent := FRoot;
@@ -1942,6 +2008,7 @@ begin
   Track.Height := 42;
   Track.Stroke.Kind := TBrushKind.None;
   Track.Fill.Color := TAlphaColors.Null;
+  FConfirmDock := Track;
   FBtnConfirmYes := CreateFluentButton(Self, Track, '', L('op.go'), fbkStandard, 120, ConfirmYesClick);
   FBtnConfirmYes.Align := TAlignLayout.Right;
   FBtnConfirmYes.Margins.Right := 8;
@@ -1953,12 +2020,37 @@ end;
 
 procedure TFileOpProgressForm.PaintBars(const P: TFileOpProgress);
 var
-  W, FileR, TotR: Single;
-  FileUnknown: Boolean;
+  FileR, TotR: Single;
+  FileUnknown, SlideFile, SlideTot: Boolean;
+
+  procedure DrawFill(AFill, ATrack: TRectangle; ARatio: Single; ASlide: Boolean);
+  var
+    TW, TH, BW, X: Single;
+  begin
+    if (AFill = nil) or (ATrack = nil) then
+      Exit;
+    TW := ATrack.Width;
+    TH := ATrack.Height;
+    if TH < 1 then
+      TH := 18;
+    if TW < 8 then
+      Exit;
+    if AFill.Align <> TAlignLayout.None then
+    begin
+      AFill.Align := TAlignLayout.None;
+      AFill.Anchors := [TAnchorKind.akLeft, TAnchorKind.akTop];
+    end;
+    if ASlide then
+    begin
+      BW := TW * 0.34;
+      X := FBarSweep * (TW + BW) - BW;
+      AFill.SetBounds(X, 0, BW, TH);
+    end
+    else
+      AFill.SetBounds(0, 0, Max(0, ARatio) * TW, TH);
+  end;
+
 begin
-  W := FFileTrack.Width;
-  if W < 8 then
-    Exit;
   FileUnknown := (P.FileBytesTotal <= 0) and DeviceOp(P) and
     (P.Phase in [opRun, opPaused]) and (P.FileName <> '');
   if P.FileBytesTotal > 0 then
@@ -1971,22 +2063,46 @@ begin
     TotR := P.TotalBytesDone / P.TotalBytesTotal
   else if P.FilesTotal > 0 then
     TotR := P.FilesDone / P.FilesTotal
+  else if P.FileBytesTotal > 0 then
+    TotR := FileR
   else
     TotR := 0;
   if FileR < 0 then FileR := 0;
   if FileR > 1 then FileR := 1;
   if TotR < 0 then TotR := 0;
   if TotR > 1 then TotR := 1;
+  { Нет знаменателя или удаление ещё не отметило ни одного файла:
+    полоса едет, а не замирает на нуле. }
+  SlideFile := (not FileUnknown) and (P.Phase = opRun) and (FileR <= 0) and
+    (P.FileBytesTotal <= 0) and (P.FileName <> '');
+  SlideTot := (P.Phase = opRun) and (TotR <= 0) and
+    ((P.Kind = okDelete) or
+     ((P.TotalBytesTotal <= 0) and (P.FilesTotal <= 0) and (P.FileBytesTotal <= 0)));
+  if SlideFile or SlideTot then
+  begin
+    FBarSweep := FBarSweep + 0.08;
+    if FBarSweep >= 1 then
+      FBarSweep := FBarSweep - 1;
+  end;
   if FileUnknown then
-    FFileFill.Width := 0
+  begin
+    if (FFileFill <> nil) and (FFileTrack <> nil) and (FFileTrack.Width >= 8) then
+    begin
+      FFileFill.Align := TAlignLayout.None;
+      FFileFill.SetBounds(0, 0, 0, Max(1, FFileTrack.Height));
+    end;
+  end
   else
-    FFileFill.Width := Max(0, FileR * W);
-  FTotalFill.Width := Max(0, TotR * (FTotalTrack.Width));
-  if FileUnknown then
+    DrawFill(FFileFill, FFileTrack, FileR, SlideFile);
+  DrawFill(FTotalFill, FTotalTrack, TotR, SlideTot);
+  if FileUnknown or SlideFile then
     FFilePct.Text := '…'
   else
     FFilePct.Text := Format('%d%%', [Round(FileR * 100)]);
-  FTotalPct.Text := Format('%d%%', [Round(TotR * 100)]);
+  if SlideTot then
+    FTotalPct.Text := '…'
+  else
+    FTotalPct.Text := Format('%d%%', [Round(TotR * 100)]);
 end;
 
 procedure TFileOpProgressForm.SyncButtons(const P: TFileOpProgress);
@@ -2020,13 +2136,18 @@ begin
 end;
 
 procedure TFileOpProgressForm.Tick(Sender: TObject);
+begin
+  if (FEngine = nil) or FConfDead then
+    Exit;
+  ApplySnap(FEngine.GetProgress);
+end;
+
+procedure TFileOpProgressForm.ApplySnap(const P: TFileOpProgress);
 var
-  P: TFileOpProgress;
   St, Human: string;
 begin
-  if FEngine = nil then
+  if FConfDead then
     Exit;
-  P := FEngine.GetProgress;
   if (not FFinished) and (not FKeepOpen) and (P.Phase = opReady) and
      (not FDeleteAsked) then
   begin
@@ -2108,6 +2229,27 @@ begin
       FBtnGo.Enabled := False;
   end;
   SyncKeyFocus;
+  if FJobId <> 0 then
+    FileOpHubNote(FJobId, P);
+  { Таймер и WM_PAINT не доходят, пока очередь забита живыми правками панели.
+    Кадр рисуем сразу, из этого же вызова. }
+  FlushPaint;
+end;
+
+procedure TFileOpProgressForm.FlushPaint;
+{$IFDEF MSWINDOWS}
+var
+  Wnd: HWND;
+{$ENDIF}
+begin
+{$IFDEF MSWINDOWS}
+  if Application.Terminated or FConfDead or (csDestroying in ComponentState) or
+     not Visible then
+    Exit;
+  Wnd := FormToHWND(Self);
+  if Wnd <> 0 then
+    UpdateWindow(Wnd);
+{$ENDIF}
 end;
 
 procedure TFileOpProgressForm.GoClick(Sender: TObject);
@@ -2763,13 +2905,42 @@ begin
   end;
   FConfirm.Visible := True;
   FConfirm.BringToFront;
+  PlaceRuleCombo(True);
   LayoutConfirm;
   SyncKeyFocus;
 end;
 
 procedure TFileOpProgressForm.HideDeleteConfirm;
 begin
+  PlaceRuleCombo(False);
   FConfirm.Visible := False;
+end;
+
+procedure TFileOpProgressForm.PlaceRuleCombo(AOnConfirm: Boolean);
+begin
+  if (FRuleCombo = nil) or (not FRuleCombo.Visible) then
+    Exit;
+  if AOnConfirm and (FConfirmDock <> nil) then
+  begin
+    FRuleCombo.Parent := FConfirmDock;
+    FRuleCombo.Margins.Rect := TRectF.Create(0, 5, 8, 5);
+  end
+  else if FFooter <> nil then
+  begin
+    FRuleCombo.Parent := FFooter;
+    FRuleCombo.Margins.Rect := TRectF.Create(0, 4, 8, 4);
+  end;
+  FRuleCombo.Align := TAlignLayout.Client;
+end;
+
+procedure TFileOpProgressForm.RuleChanged(Sender: TObject);
+begin
+  if (FEngine = nil) or (FRuleCombo = nil) then
+    Exit;
+  if (FRuleCombo.ItemIndex < Ord(Low(TOpConflictRule))) or
+     (FRuleCombo.ItemIndex > Ord(High(TOpConflictRule))) then
+    Exit;
+  FEngine.ConflictRule := TOpConflictRule(FRuleCombo.ItemIndex);
 end;
 
 procedure TFileOpProgressForm.ConfirmYesClick(Sender: TObject);
@@ -2777,7 +2948,10 @@ begin
   FDeleteAsked := True;
   HideDeleteConfirm;
   HubArm(FJobId, False);
-  SyncKeyFocus;
+  if Assigned(FEngine) and not FConfDead then
+    ApplySnap(FEngine.GetProgress)
+  else
+    SyncKeyFocus;
 end;
 
 procedure TFileOpProgressForm.ConfirmNoClick(Sender: TObject);
@@ -2873,6 +3047,8 @@ begin
     FConfirm.Fill.Color := AColors.Background;
   if Assigned(FArchCombo) then
     FArchCombo.ApplyTheme(AColors);
+  if Assigned(FRuleCombo) then
+    FRuleCombo.ApplyTheme(AColors);
   ApplyNativeChrome;
   ThemeTree(FRoot, AColors);
 

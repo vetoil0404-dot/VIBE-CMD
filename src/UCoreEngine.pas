@@ -56,6 +56,8 @@ function GetFileIconRaw(const AFilePath: string; AIsDir: Boolean;
   APixelSize: Integer = 256): Boolean;
 function ExtractDockJumboRaw(const AFilePath: string; AIsDir: Boolean;
   out APixels: TBytes; out AOutW, AOutH: Integer): Boolean;
+function GetStockIconRaw(AId: Integer; out APixels: TBytes;
+  out AOutW, AOutH: Integer; APixelSize: Integer = 256): Boolean;
 function GetShellItemIconRaw(const AItem: IUnknown; AIsDir: Boolean;
   out APixels: TBytes; out AOutW, AOutH: Integer;
   APixelSize: Integer = 256): Boolean;
@@ -1889,6 +1891,24 @@ begin
     end;
   end;
   Result := GetFileIconRaw(AFilePath, False, APixels, AOutW, AOutH, 256);
+end;
+
+function GetStockIconRaw(AId: Integer; out APixels: TBytes;
+  out AOutW, AOutH: Integer; APixelSize: Integer): Boolean;
+var
+  Info: TSHStockIconInfo;
+begin
+  Result := False;
+  SetLength(APixels, 0);
+  AOutW := 0;
+  AOutH := 0;
+  if APixelSize < 16 then
+    APixelSize := 16;
+  FillChar(Info, SizeOf(Info), 0);
+  Info.cbSize := SizeOf(Info);
+  if Failed(SHGetStockIconInfo(AId, SHGSI_SYSICONINDEX, Info)) then
+    Exit;
+  Result := BestSysIconRaw(Info.iSysImageIndex, APixels, AOutW, AOutH, APixelSize);
 end;
 
 procedure GetTypeIconBitmap(const AIconKey: string; AIsDir: Boolean; var ABitmap: FMX.Graphics.TBitmap);

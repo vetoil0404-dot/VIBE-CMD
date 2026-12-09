@@ -1,7 +1,9 @@
 unit uUpdate;
 
 {
-  Проверка релиза GitHub и замена только exe.
+  Проверка релиза GitHub и замена exe.
+  Рядом с exe в архиве может лежать папка lang: помощник
+  копирует её файлы с заменой и не удаляет лишние.
   Адрес репозитория лежит в настройках. Токен не хранится.
   Помощник ждёт выход процесса: иначе новый экземпляр
   прилипает к старому окну и оба закрываются.
@@ -42,6 +44,33 @@ const
     'Copy-Item -LiteralPath $src -Destination $dst -Force' + sLineBreak +
     '$dstLen = (Get-Item -LiteralPath $dst).Length' + sLineBreak +
     'if ($srcLen -ne $dstLen) { exit 1 }' + sLineBreak +
+    '$langSrc = ''''' + sLineBreak +
+    'if ($args.Count -ge 4) { $langSrc = $args[3] }' + sLineBreak +
+    '$langMark = ''''' + sLineBreak +
+    'if ($args.Count -ge 5) { $langMark = $args[4] }' + sLineBreak +
+    'if ($langSrc -ne '''') {' + sLineBreak +
+    '  $langOk = $false' + sLineBreak +
+    '  try {' + sLineBreak +
+    '    if (-not (Test-Path -LiteralPath $langSrc)) { throw ''missing'' }' + sLineBreak +
+    '    $langDst = Join-Path (Split-Path -Parent $dst) ''lang''' + sLineBreak +
+    '    $srcFull = [IO.Path]::GetFullPath($langSrc).TrimEnd(''\'')' + sLineBreak +
+    '    $dstFull = [IO.Path]::GetFullPath($langDst).TrimEnd(''\'')' + sLineBreak +
+    '    if ($srcFull -eq $dstFull) { throw ''same'' }' + sLineBreak +
+    '    New-Item -ItemType Directory -Force -Path $langDst | Out-Null' + sLineBreak +
+    '    Get-ChildItem -LiteralPath $langSrc -File -Force | ForEach-Object {' + sLineBreak +
+    '      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $langDst $_.Name) -Force' + sLineBreak +
+    '    }' + sLineBreak +
+    '    $langOk = $true' + sLineBreak +
+    '  } catch {' + sLineBreak +
+    '    if ($langMark -ne '''') { try { Set-Content -LiteralPath $langMark -Value ''1'' -Encoding ASCII } catch {} }' + sLineBreak +
+    '  }' + sLineBreak +
+    '  if ($langOk) {' + sLineBreak +
+    '    if ($langMark -ne '''') { try { Remove-Item -LiteralPath $langMark -Force } catch {} }' + sLineBreak +
+    '    $srcParent = [IO.Path]::GetFullPath((Split-Path -Parent $langSrc))' + sLineBreak +
+    '    $dstParent = [IO.Path]::GetFullPath((Split-Path -Parent $dst))' + sLineBreak +
+    '    if ($srcParent -ne $dstParent) { try { Remove-Item -LiteralPath $langSrc -Recurse -Force } catch {} }' + sLineBreak +
+    '  }' + sLineBreak +
+    '}' + sLineBreak +
     'Start-Process -FilePath $dst' + sLineBreak +
     'Remove-Item -LiteralPath $src -Force' + sLineBreak +
     'Remove-Item -LiteralPath $PSCommandPath -Force' + sLineBreak;
@@ -230,7 +259,7 @@ var
   Info: PVSFixedFileInfo;
   Len: UINT;
 begin
-  Result := '1.0.1';
+  Result := '1.0.3';
   Sz := GetFileVersionInfoSize(PChar(ParamStr(0)), Dummy);
   if Sz = 0 then
     Exit;
@@ -712,6 +741,19 @@ begin
   end;
 end;
 
+function LangBesideExe(const AExe: string): string;
+var
+  Dir: string;
+begin
+  Result := '';
+  Dir := ExcludeTrailingPathDelimiter(ExtractFilePath(AExe));
+  if Dir = '' then
+    Exit;
+  Dir := System.IOUtils.TPath.Combine(Dir, 'lang');
+  if TDirectory.Exists(Dir) then
+    Result := Dir;
+end;
+
 function FindInnerExe(const ARoot: string): string;
 var
   Files, Exes: TArray<string>;
@@ -784,9 +826,9 @@ begin
     Result := 'powershell.exe';
 end;
 
-function StartHelper(const ASrc, ADst: string; AElevate: Boolean): Boolean;
+function StartHelper(const ASrc, ADst, ALang: string; AElevate: Boolean): Boolean;
 var
-  Script, Params, Ps, Op: string;
+  Script, Params, Ps, Op, Lang, Mark: string;
   Code: NativeInt;
 begin
   Result := False;
@@ -794,6 +836,16 @@ begin
     Exit;
   if (Pos('"', ASrc) > 0) or (Pos('"', ADst) > 0) then
     Exit;
+  Lang := ALang;
+  Mark := System.IOUtils.TPath.Combine(UpdateRoot, 'lang.fail');
+  if (Lang <> '') and ((Pos('"', Lang) > 0) or (Pos('"', Mark) > 0)) then
+  begin
+    Lang := '';
+    try
+      TFile.WriteAllText(Mark, '1', TEncoding.ASCII);
+    except
+    end;
+  end;
   Script := System.IOUtils.TPath.Combine(UpdateRoot, Format('apply-%d-%d.ps1',
     [GetCurrentProcessId, Integer(GetTickCount)]));
   if Pos('"', Script) > 0 then
@@ -802,6 +854,8 @@ begin
   Ps := PowerShellPath;
   Params := Format('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s" %d "%s" "%s"',
     [Script, GetCurrentProcessId, ASrc, ADst]);
+  if Lang <> '' then
+    Params := Params + Format(' "%s" "%s"', [Lang, Mark]);
   if AElevate then
     Op := 'runas'
   else
@@ -1006,7 +1060,7 @@ begin
     Exit;
   GSettings.UpdateLastCheck := FormatDateTime('yyyy-mm-dd', Date);
   try
-    GSettings.SaveAsync;
+    GSettings.SaveAsync(False);
   except
   end;
 end;
@@ -1158,6 +1212,34 @@ begin
   end;
 end;
 
+function LangFailText: string;
+begin
+  Result := L('upd.langfail');
+  if Result <> 'upd.langfail' then
+    Exit;
+  if SameText(CurrentLanguage, 'ru') then
+    Result := 'Языковые файлы не обновились'
+  else if SameText(CurrentLanguage, 'ua') then
+    Result := 'Мовні файли не оновились'
+  else if SameText(CurrentLanguage, 'de') then
+    Result := 'Sprachdateien wurden nicht aktualisiert'
+  else if SameText(CurrentLanguage, 'pl') then
+    Result := 'Pliki językowe nie zostały zaktualizowane'
+  else
+    Result := 'Language files were not updated';
+end;
+
+procedure NoteLangFail;
+var
+  Mark: string;
+begin
+  Mark := System.IOUtils.TPath.Combine(UpdateRoot, 'lang.fail');
+  if not TFile.Exists(Mark) then
+    Exit;
+  TryDelete(Mark);
+  ShowNote(LangFailText);
+end;
+
 procedure ArmAutoUpdate(AOwner: TCommonCustomForm; ASettings: TAppSettings);
 begin
   if AOwner <> nil then
@@ -1170,7 +1252,10 @@ begin
   TThread.ForceQueue(nil,
     procedure
     begin
-      if not UpdateAlive or (GSettings = nil) or not GSettings.UpdateAuto then
+      if not UpdateAlive then
+        Exit;
+      NoteLangFail;
+      if (GSettings = nil) or not GSettings.UpdateAuto then
         Exit;
       if GSettings.UpdateLastCheck = FormatDateTime('yyyy-mm-dd', Date) then
         Exit;
@@ -1668,7 +1753,7 @@ end;
 
 procedure TUpdateOffer.TryInstall(const APayload: string);
 var
-  Staged, Dir: string;
+  Staged, Dir, LangDir: string;
   Elevated, StagedCopy: Boolean;
 begin
   if FInstalling or not UpdateAlive then
@@ -1691,6 +1776,11 @@ begin
   FInstalling := True;
   FBtnUpdate.Enabled := False;
   Dir := ExtractFilePath(ParamStr(0));
+  LangDir := LangBesideExe(APayload);
+  if (LangDir <> '') and SameText(
+    ExcludeTrailingPathDelimiter(ExtractFilePath(LangDir)),
+    ExcludeTrailingPathDelimiter(Dir)) then
+    LangDir := '';
   Elevated := False;
   Staged := '';
   StagedCopy := False;
@@ -1728,7 +1818,7 @@ begin
   else if StagedCopy then
     TryDelete(APayload);
   FReady := Staged;
-  if not StartHelper(Staged, ParamStr(0), Elevated) then
+  if not StartHelper(Staged, ParamStr(0), LangDir, Elevated) then
   begin
     FInstalling := False;
     if not Elevated then

@@ -168,6 +168,11 @@ type
     procedure LayoutFunctionBar;
     procedure LayoutWorkArea;
     procedure ApplyLeftPanelWidth(AWidth: Single);
+    function PanelWidthFloor(APanel: TFilePanel): Single;
+    procedure PanelWidthLimits(ASpace: Single; out ALeftMin, ARightMin: Single);
+    function CalcMinWindowWidth: Integer;
+    procedure ApplyMinWindowWidth;
+    procedure PreviewActiveChanged(Sender: TObject);
     function CenterBandWidth: Single;
     procedure ApplyCenterBandLayout;
     procedure BuildOpPill;
@@ -396,7 +401,7 @@ const
   LAUNCH_PATH_CHARS = 2048;
   TITLEBAR_HEIGHT = 40;
   CAPTION_BTN_W = 47;
-  APP_VERSION_FALLBACK = '1.0.1';
+  APP_VERSION_FALLBACK = '1.0.3';
   VIBE_NEON = $FF00D4FF;
   VIBE_MONO_FONT = 'Cascadia Mono';
   ICON_CHROME_MIN = #$E921;
@@ -959,13 +964,13 @@ begin
     if FSettings.Transparency <> 0 then
     begin
       FSettings.Transparency := 0;
-      FSettings.SaveAsync;
+      FSettings.SaveAsync(False);
     end;
   end
   else if FSettings.Transparency <> 100 then
   begin
     FSettings.Transparency := 100;
-    FSettings.SaveAsync;
+    FSettings.SaveAsync(False);
   end;
   ConfigureWindowOpacity(FSettings.Transparency);
   SeedDockIfNeeded(FSettings);
@@ -3508,6 +3513,7 @@ type
     Track: TRectangle;
     Fill: TRectangle;
     XBtn: TRectangle;
+    Sweep: Single;
     SubShown: string;
     SubShift: Single;
     SubHold: Integer;
@@ -3537,6 +3543,9 @@ begin
   Result := LCount(N, 'main.ops.one', 'main.ops.few', 'main.ops.many');
 end;
 
+type
+  TPopupAccess = class(TPopup);
+
 procedure TMainForm.OpHubChanged(Sender: TObject);
 begin
   RefreshOpUi;
@@ -3549,10 +3558,32 @@ begin
 end;
 
 procedure TMainForm.RefreshOpUi;
+var
+  Wnd: HWND;
+  Pop: TCommonCustomForm;
 begin
   LayoutOpPill;
   if Assigned(FOpPop) and FOpPop.IsOpen then
     SyncOpRows;
+  if Application.Terminated or (csDestroying in ComponentState) then
+    Exit;
+  if (FileOpHubCount = 0) and not (Assigned(FOpPop) and FOpPop.IsOpen) then
+    Exit;
+  { Пилюля и строка в попапе. Очередь живых правок не даёт дойти WM_PAINT. }
+  if Assigned(FOpPop) and FOpPop.IsOpen and FOpPop.HasPopupForm and
+     (TPopupAccess(FOpPop).PopupForm is TCommonCustomForm) then
+  begin
+    Pop := TCommonCustomForm(TPopupAccess(FOpPop).PopupForm);
+    if not (csDestroying in Pop.ComponentState) then
+    begin
+      Wnd := FormToHWND(Pop);
+      if Wnd <> 0 then
+        UpdateWindow(Wnd);
+    end;
+  end;
+  Wnd := FormToHWND(Self);
+  if Wnd <> 0 then
+    UpdateWindow(Wnd);
 end;
 
 function TMainForm.OpPillOnRail: Boolean;
@@ -3713,7 +3744,7 @@ var
   R: TOpRow;
   Same: Boolean;
   XCap: TText;
-  BarW: Single;
+  BarW, BW, BarX: Single;
 
   procedure StepSub(ARow: TOpRow; const AText: string);
   const
@@ -3895,8 +3926,9 @@ begin
       R.Track.ClipChildren := True;
       R.Fill := TRectangle.Create(Self);
       R.Fill.Parent := R.Track;
-      R.Fill.Align := TAlignLayout.Left;
-      R.Fill.Width := 0;
+      R.Fill.Align := TAlignLayout.None;
+      R.Fill.Anchors := [TAnchorKind.akLeft, TAnchorKind.akTop];
+      R.Fill.SetBounds(0, 0, 0, 3);
       R.Fill.Stroke.Kind := TBrushKind.None;
       R.Fill.HitTest := False;
       FOpRows.Add(R);
@@ -3934,12 +3966,26 @@ begin
       R.Fill.Fill.Color := FColors.SelectionColor;
     R.Track.Fill.Color := FColors.ControlFill;
     BarW := R.Track.Width;
+    if BarW < 8 then
+      BarW := BodyW - 44;
+    if R.Fill.Align <> TAlignLayout.None then
+    begin
+      R.Fill.Align := TAlignLayout.None;
+      R.Fill.Anchors := [TAnchorKind.akLeft, TAnchorKind.akTop];
+    end;
     if V.State = jsQueued then
-      R.Fill.Width := 0
+      R.Fill.SetBounds(0, 0, 0, 3)
     else if V.Indeterminate then
-      R.Fill.Width := BarW * 0.25
+    begin
+      BW := BarW * 0.34;
+      BarX := R.Sweep * (BarW + BW) - BW;
+      R.Sweep := R.Sweep + 0.12;
+      if R.Sweep >= 1 then
+        R.Sweep := R.Sweep - 1;
+      R.Fill.SetBounds(BarX, 0, BW, 3);
+    end
     else
-      R.Fill.Width := BarW * V.Percent / 100;
+      R.Fill.SetBounds(0, 0, BarW * V.Percent / 100, 3);
   end;
 end;
 
@@ -4510,6 +4556,7 @@ begin
   FLeftPanel.Align := TAlignLayout.None;
   FLeftPanel.OnPathChanged := LeftPanelPathChanged;
   FLeftPanel.OnQuickView := PanelQuickView;
+  FLeftPanel.OnPreviewActive := PreviewActiveChanged;
   FLeftPanel.OnCursorChange := PanelCursorChanged;
   FLeftPanel.OnStatusView := PanelStatusView;
   FLeftPanel.OnMouseModePick := PanelMouseModePick;
@@ -4521,6 +4568,7 @@ begin
   FRightPanel.Align := TAlignLayout.None;
   FRightPanel.OnPathChanged := RightPanelPathChanged;
   FRightPanel.OnQuickView := PanelQuickView;
+  FRightPanel.OnPreviewActive := PreviewActiveChanged;
   FRightPanel.OnCursorChange := PanelCursorChanged;
   FRightPanel.OnStatusView := PanelStatusView;
   FRightPanel.OnMouseModePick := PanelMouseModePick;
@@ -4971,9 +5019,71 @@ begin
   LayoutOpPill;
 end;
 
+function TMainForm.PanelWidthFloor(APanel: TFilePanel): Single;
+var
+  Qv: Single;
+begin
+  Result := MIN_PANEL_WIDTH;
+  if not Assigned(APanel) then
+    Exit;
+  Qv := APanel.PreviewWidthFloor;
+  if Qv > Result then
+    Result := Qv;
+end;
+
+procedure TMainForm.PanelWidthLimits(ASpace: Single; out ALeftMin, ARightMin: Single);
+begin
+  ALeftMin := PanelWidthFloor(FLeftPanel);
+  ARightMin := PanelWidthFloor(FRightPanel);
+  if (ASpace > 1) and (ALeftMin + ARightMin > ASpace) then
+  begin
+    ALeftMin := ASpace * ALeftMin / (ALeftMin + ARightMin);
+    ARightMin := ASpace - ALeftMin;
+  end;
+end;
+
+function TMainForm.CalcMinWindowWidth: Integer;
+var
+  Need: Single;
+begin
+  Need := PanelWidthFloor(FLeftPanel) + PanelWidthFloor(FRightPanel) +
+    CenterBandWidth + WORK_PAD_L + WORK_PAD_R;
+  Result := Ceil(Need);
+  if Result < MIN_WINDOW_WIDTH then
+    Result := MIN_WINDOW_WIDTH;
+end;
+
+procedure TMainForm.ApplyMinWindowWidth;
+var
+  MinW: Integer;
+begin
+  if csDestroying in ComponentState then
+    Exit;
+  MinW := CalcMinWindowWidth;
+  if Constraints.MinWidth <> MinW then
+    Constraints.MinWidth := MinW;
+  {$IFDEF MSWINDOWS}
+  if (not IsWindowMaximized) and
+     ((FormToHWND(Self) = 0) or not IsIconic(FormToHWND(Self))) and
+     (Width < MinW) then
+    Width := MinW;
+  {$ELSE}
+  if (not IsWindowMaximized) and (Width < MinW) then
+    Width := MinW;
+  {$ENDIF}
+end;
+
+procedure TMainForm.PreviewActiveChanged(Sender: TObject);
+begin
+  ApplyMinWindowWidth;
+  if not FSplitDragging then
+    LayoutWorkArea;
+  UpdateViewButtons;
+end;
+
 procedure TMainForm.LayoutWorkArea;
 var
-  InnerW, InnerH, PanelSpace, LeftW, RightW, MinPanel, X, BandW: Single;
+  InnerW, InnerH, PanelSpace, LeftW, RightW, LeftMin, RightMin, X, BandW: Single;
 begin
   if not Assigned(FWorkArea) or not Assigned(FLeftPanel) or
      not Assigned(FRightPanel) or not Assigned(FCenterCluster) then
@@ -4988,10 +5098,11 @@ begin
   PanelSpace := InnerW - BandW;
   if PanelSpace < 2 then
     PanelSpace := 2;
-  MinPanel := Min(MIN_PANEL_WIDTH, PanelSpace / 2);
+  PanelWidthLimits(PanelSpace, LeftMin, RightMin);
   if FLeftPanelRatio <= 0 then
     FLeftPanelRatio := 0.5;
-  LeftW := EnsureRange(Round(PanelSpace * FLeftPanelRatio), MinPanel, PanelSpace - MinPanel);
+  LeftW := EnsureRange(Round(PanelSpace * FLeftPanelRatio), LeftMin,
+    PanelSpace - RightMin);
   RightW := PanelSpace - LeftW;
 
   X := WORK_PAD_L;
@@ -5005,7 +5116,7 @@ end;
 
 procedure TMainForm.ApplyLeftPanelWidth(AWidth: Single);
 var
-  InnerW, PanelSpace, MinPanel, LeftW: Single;
+  InnerW, PanelSpace, LeftMin, RightMin, LeftW: Single;
 begin
   if not Assigned(FWorkArea) then
     Exit;
@@ -5013,8 +5124,8 @@ begin
   PanelSpace := InnerW - CenterBandWidth;
   if PanelSpace < 2 then
     Exit;
-  MinPanel := Min(MIN_PANEL_WIDTH, PanelSpace / 2);
-  LeftW := EnsureRange(AWidth, MinPanel, PanelSpace - MinPanel);
+  PanelWidthLimits(PanelSpace, LeftMin, RightMin);
+  LeftW := EnsureRange(AWidth, LeftMin, PanelSpace - RightMin);
   if PanelSpace > 0 then
     FLeftPanelRatio := LeftW / PanelSpace;
   LayoutWorkArea;
@@ -5776,6 +5887,7 @@ begin
   LayoutFunctionBar;
   LayoutCmdBar;
   SyncCmdPath;
+  ApplyMinWindowWidth;
   ApplyMinWindowHeight;
 end;
 

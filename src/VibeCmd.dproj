@@ -4,7 +4,7 @@
         <MainSource>VibeCmd.dpr</MainSource>
         <Base>True</Base>
         <Config Condition="'$(Config)'==''">Release</Config>
-        <TargetedPlatforms>32769</TargetedPlatforms>
+        <TargetedPlatforms>32771</TargetedPlatforms>
         <AppType>Application</AppType>
         <FrameworkType>FMX</FrameworkType>
         <ProjectVersion>20.3</ProjectVersion>
@@ -77,7 +77,7 @@
         <DCC_ImageBase>00400000</DCC_ImageBase>
         <SanitizedProjectName>VibeCmd</SanitizedProjectName>
         <VerInfo_Locale>8192</VerInfo_Locale>
-        <VerInfo_Keys>CompanyName=;FileDescription=;FileVersion=1.0.0.0;InternalName=;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProductName=;ProductVersion=1.0.0.0;Comments=;CFBundleName=</VerInfo_Keys>
+        <VerInfo_Keys>CompanyName=;FileDescription=;FileVersion=1.0.3.0;InternalName=;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProductName=;ProductVersion=1.0.3.0;Comments=;CFBundleName=</VerInfo_Keys>
         <DCC_Namespace>System;Xml;Data;Datasnap;Web;Soap;$(DCC_Namespace)</DCC_Namespace>
         <DCC_UnitSearchPath>C:\Users\u0044\Documents\Skia4Delphi\Source;C:\Users\u0044\Documents\Skia4Delphi\Source\FMX;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
         <Icon_MainIcon>$(BDS)\bin\delphi_PROJECTICON.ico</Icon_MainIcon>
@@ -123,7 +123,7 @@
         <DCC_Namespace>Winapi;System.Win;Data.Win;Datasnap.Win;Web.Win;Soap.Win;Xml.Win;Bde;$(DCC_Namespace)</DCC_Namespace>
         <BT_BuildType>Debug</BT_BuildType>
         <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
-        <VerInfo_Keys>CompanyName=;FileDescription=V!BE CMD;FileVersion=1.0.0.0;InternalName=V!BE CMD;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=V!BE CMD;ProductVersion=1.0.0.0;Comments=</VerInfo_Keys>
+        <VerInfo_Keys>CompanyName=;FileDescription=V!BE CMD;FileVersion=1.0.3.0;InternalName=V!BE CMD;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=V!BE CMD;ProductVersion=1.0.3.0;Comments=</VerInfo_Keys>
         <VerInfo_Locale>1033</VerInfo_Locale>
         <Manifest_File>$(BDS)\bin\default_app.manifest</Manifest_File>
         <UWP_DelphiLogo44>$(BDS)\bin\Artwork\Windows\UWP\delphi_UwpDefault_44.png</UWP_DelphiLogo44>
@@ -132,10 +132,10 @@
     <PropertyGroup Condition="'$(Base_Win64)'!=''">
         <DCC_Namespace>Winapi;System.Win;Data.Win;Datasnap.Win;Web.Win;Soap.Win;Xml.Win;Bde;$(DCC_Namespace)</DCC_Namespace>
         <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
-        <VerInfo_Keys>CompanyName=;FileDescription=V!BE CMD;FileVersion=1.0.0.0;InternalName=V!BE CMD;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=V!BE CMD;ProductVersion=1.0.0.0;Comments=</VerInfo_Keys>
+        <VerInfo_Keys>CompanyName=;FileDescription=V!BE CMD;FileVersion=1.0.3.0;InternalName=V!BE CMD;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=V!BE CMD;ProductVersion=1.0.3.0;Comments=</VerInfo_Keys>
         <VerInfo_Locale>1033</VerInfo_Locale>
         <Manifest_File>$(BDS)\bin\default_app.manifest</Manifest_File>
-        <Icon_MainIcon>ProjectTC_Icon1.ico</Icon_MainIcon>
+        <Icon_MainIcon>VibeCmd_Icon.ico</Icon_MainIcon>
         <UWP_DelphiLogo44>$(BDS)\bin\Artwork\Windows\UWP\delphi_UwpDefault_44.png</UWP_DelphiLogo44>
         <UWP_DelphiLogo150>$(BDS)\bin\Artwork\Windows\UWP\delphi_UwpDefault_150.png</UWP_DelphiLogo150>
         <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
@@ -154,7 +154,7 @@
         <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
         <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
         <VerInfo_Locale>1033</VerInfo_Locale>
-        <VerInfo_Keys>CompanyName=;FileDescription=V!BE CMD;FileVersion=1.0.0.0;InternalName=V!BE CMD;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=V!BE CMD;ProductVersion=1.0.0.0;Comments=</VerInfo_Keys>
+        <VerInfo_Keys>CompanyName=;FileDescription=V!BE CMD;FileVersion=1.0.3.0;InternalName=V!BE CMD;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=V!BE CMD;ProductVersion=1.0.3.0;Comments=</VerInfo_Keys>
         <Icon_MainIcon>VibeCmd_Icon.ico</Icon_MainIcon>
         <UWP_DelphiLogo44>..\ART\Vibecmd_v3.png</UWP_DelphiLogo44>
         <UWP_DelphiLogo150>..\ART\Vibecmd_v3.png</UWP_DelphiLogo150>
@@ -173,7 +173,7 @@
         <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
         <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
         <VerInfo_Locale>1033</VerInfo_Locale>
-        <VerInfo_Keys>CompanyName=;FileDescription=V!BE CMD;FileVersion=1.0.0.0;InternalName=V!BE CMD;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=V!BE CMD;ProductVersion=1.0.0.0;Comments=</VerInfo_Keys>
+        <VerInfo_Keys>CompanyName=;FileDescription=V!BE CMD;FileVersion=1.0.3.0;InternalName=V!BE CMD;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=V!BE CMD;ProductVersion=1.0.3.0;Comments=</VerInfo_Keys>
         <Icon_MainIcon>ProjectTC_Icon1.ico</Icon_MainIcon>
         <UWP_DelphiLogo44>VibeCmd.png</UWP_DelphiLogo44>
         <UWP_DelphiLogo150>VibeCmd.png</UWP_DelphiLogo150>
@@ -206,8 +206,11 @@
         <DCCReference Include="uLangBind.pas"/>
         <DCCReference Include="uFileOps.pas"/>
         <DCCReference Include="uFileOpEngine.pas"/>
+        <DCCReference Include="uFileLock.pas"/>
         <DCCReference Include="uFileOpProgressForm.pas"/>
         <DCCReference Include="uConflictDialog.pas"/>
+        <DCCReference Include="uMapDriveDialog.pas"/>
+        <DCCReference Include="uBinConfirmDialog.pas"/>
         <DCCReference Include="uFilePreview.pas"/>
         <DCCReference Include="uFontConvert.pas"/>
         <DCCReference Include="uQuickViewForm.pas"/>
@@ -227,6 +230,7 @@
         <DCCReference Include="uPsdPreview.pas"/>
         <DCCReference Include="uVecPreview.pas"/>
         <DCCReference Include="uDxfPreview.pas"/>
+        <DCCReference Include="u3mf.pas"/>
         <DCCReference Include="uMeshPreview.pas"/>
         <DCCReference Include="uHdrPreview.pas"/>
         <DCCReference Include="uMpvPlayer.pas"/>
@@ -235,6 +239,8 @@
         <DCCReference Include="uPeInfo.pas"/>
         <DCCReference Include="uNetworkVfs.pas"/>
         <DCCReference Include="uNetworkPanel.pas"/>
+        <DCCReference Include="uUpdate.pas"/>
+        <DCCReference Include="uDeps.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>
@@ -266,7 +272,7 @@
                 <Platform value="Android">False</Platform>
                 <Platform value="Android64">True</Platform>
                 <Platform value="Win32">True</Platform>
-                <Platform value="Win64">False</Platform>
+                <Platform value="Win64">True</Platform>
             </Platforms>
             <Deployment Version="5">
                 <DeployFile LocalName="$(BDS)\Redist\iossimulator\libcgunwind.1.0.dylib" Class="DependencyModule">

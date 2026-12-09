@@ -4,6 +4,10 @@
   Хранение и загрузка пользовательских настроек в VibeSetting.ini
   в папке данных пользователя (GetHomePath\VibeCmd), рядом с DockIcons.
   /ini= подменяет этот файл до создания настроек. Чужой запуск ini не меняет.
+  Запись идёт в соседний .tmp, затем MoveFileEx поверх основного.
+  После удачной замены копия лежит в .bak. Файл без Main читается из bak.
+  Нет целых Main и Dock — сессия на диск не пишется, пока пользователь
+  сам не изменит настройку.
   Поддерживаются вкладки обеих панелей, вид/зум/сортировка каждой вкладки
   и геометрия окна. Старый формат (один Path на панель) читается как одна вкладка.
 }
@@ -25,6 +29,8 @@ type
   TDockAlign = (daLeft, daCenter, daFree);
   TFileOpMode = (fomQuiet, fomExplorer, fomVibe);
   TMouseSelectMode = (msmVibe, msmExplorer);
+  { Behavior/PanelAnim: 0 нет, 1 затухание, 2 сдвиг, 3 масштаб, 4 подъём. }
+  TPanelAnim = (paNone, paFade, paShift, paScale, paRise);
 
   TTabState = record
     Path: string;
@@ -58,7 +64,7 @@ type
     FPending: TObject;
     function StrToBoolDef(const S: string; Def: Boolean): Boolean;
     function DefaultTab(const APath: string): TTabState;
-    procedure LoadSide(Ini: TIniFile; const ASection: string; var ASide: TSideState);
+    procedure LoadSide(Ini: TCustomIniFile; const ASection: string; var ASide: TSideState);
     procedure PrefsWorker;
   public
     Theme: TAppTheme;
@@ -112,6 +118,8 @@ type
     MouseSelectMode: TMouseSelectMode;
     AutoStart: Boolean;
     SingleInstance: Boolean;
+    { Смена папки. Новая установка — paNone, без задержки. }
+    PanelAnim: TPanelAnim;
     { GitHub owner/repo, автопроверка, канал test,
       пропущенные tag_name через «|», дата последней проверки yyyy-mm-dd.
       Маска файла релиза от разрядности exe, в ini её нет. }
@@ -150,8 +158,11 @@ type
     procedure SaveSearchHistory;
     { Только секция Dock — в фоне, без блокировки UI. }
     procedure SaveDockAsync;
-    { Снимок настроек и одна запись в фоне. UI этот файл не ждёт. }
-    procedure SaveAsync;
+    { Снимок настроек и одна запись в фоне. UI этот файл не ждёт.
+      Это явная правка: на подозрительный ini писать можно. }
+    procedure SaveAsync; overload;
+    { False — не писать, если ini подозрительный, и не снимать запрет сессии. }
+    procedure SaveAsync(AExplicit: Boolean); overload;
     { Дождаться фоновой записи. Выход и закрытие диалога терять правку не должны. }
     procedure FlushPrefs;
     function PrefsDirty: Boolean;
@@ -185,14 +196,98 @@ uses
   System.IOUtils;
 {$ENDIF}
 
-procedure UpdateIni(const AFile: string; const AEdit: TProc<TCustomIniFile>); forward;
+function UpdateIni(const AFile: string; const AEdit: TProc<TCustomIniFile>): Boolean; forward;
 
 var
   GSettingsSaveLock: TCriticalSection;
   GSettingsIniOverride: string;
+  { True: основной ini без целого Main+Dock, bak тоже не восстановил файл.
+    SaveSession и посев дока молчат. Явная правка снимает запрет после записи. }
+  GSessionHold: Boolean;
 
 const
   DEFAULT_ZOOM = 100;
+
+function IniHasSection(const AFile, ASection: string): Boolean;
+var
+  Ini: TMemIniFile;
+begin
+  Result := False;
+  if (AFile = '') or not FileExists(AFile) then
+    Exit;
+  try
+    Ini := TMemIniFile.Create(AFile);
+    try
+      Result := Ini.SectionExists(ASection);
+    finally
+      Ini.Free;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
+function TmpIniReady(const AFile: string): Boolean;
+var
+  Ini: TMemIniFile;
+  Secs: TStringList;
+begin
+  Result := False;
+  if not FileExists(AFile) then
+    Exit;
+  try
+    if TFile.GetSize(AFile) <= 0 then
+      Exit;
+    Ini := TMemIniFile.Create(AFile);
+    try
+      Secs := TStringList.Create;
+      try
+        Ini.ReadSections(Secs);
+        Result := Secs.Count > 0;
+      finally
+        Secs.Free;
+      end;
+    finally
+      Ini.Free;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
+function MoveIniOver(const ATmp, ADest: string): Boolean;
+begin
+  Result := False;
+{$IFDEF MSWINDOWS}
+  if (ATmp = '') or (ADest = '') then
+    Exit;
+  Result := MoveFileEx(PChar(ATmp), PChar(ADest), MOVEFILE_REPLACE_EXISTING);
+{$ENDIF}
+end;
+
+function SessionHeld: Boolean;
+begin
+  if GSettingsSaveLock <> nil then
+    GSettingsSaveLock.Enter;
+  try
+    Result := GSessionHold;
+  finally
+    if GSettingsSaveLock <> nil then
+      GSettingsSaveLock.Leave;
+  end;
+end;
+
+procedure SetSessionHold(AHold: Boolean);
+begin
+  if GSettingsSaveLock <> nil then
+    GSettingsSaveLock.Enter;
+  try
+    GSessionHold := AHold;
+  finally
+    if GSettingsSaveLock <> nil then
+      GSettingsSaveLock.Leave;
+  end;
+end;
 
 constructor TAppSettings.Create;
 var
@@ -214,6 +309,7 @@ begin
   FollowCursor := True;
   PreviewFill := False;
   WindowAnimate := True;
+  PanelAnim := paNone;
   ShowNetworkButton := True;
   ShowHiddenFiles := False;
   ShowFolderSizes := True;
@@ -386,7 +482,7 @@ begin
     Result := Def;
 end;
 
-procedure TAppSettings.LoadSide(Ini: TIniFile; const ASection: string; var ASide: TSideState);
+procedure TAppSettings.LoadSide(Ini: TCustomIniFile; const ASection: string; var ASide: TSideState);
 var
   TabCount, I, LegacyZoom: Integer;
   TabSec, LegacyPath: string;
@@ -494,19 +590,39 @@ end;
 
 procedure TAppSettings.Load;
 var
-  Ini: TIniFile;
-  Source: string;
+  Ini: TMemIniFile;
+  Source, Bak: string;
+  FromBak: Boolean;
 begin
   DockSeedPending := True;
   DockAlign := daCenter;
   FIniSource := '';
+  { Пока не увидим целые Main и Dock, сессию и посев дока не пишем. }
+  SetSessionHold(True);
   Source := FFileName;
-  { /ini= не ищет файл в папке exe. Нет файла — остаются значения по умолчанию. }
-  if not FileExists(Source) then
-    Exit;
+  Bak := Source + '.bak';
+  FromBak := False;
+  { /ini= не ищет файл в папке exe. Нет Main — это не первый запуск:
+    пустой или оборванный файл не должен затереться типовыми. }
+  if not IniHasSection(Source, 'Main') then
+  begin
+    if IniHasSection(Bak, 'Main') then
+    begin
+      Source := Bak;
+      FromBak := True;
+    end
+    else
+    begin
+      if not FileExists(FFileName) and not FileExists(Bak) then
+        SetSessionHold(False);
+      Exit;
+    end;
+  end;
 
-  FIniSource := Source;
-  Ini := TIniFile.Create(Source);
+  { Bak только читаем. Запись всегда в основной путь, не в .bak. }
+  if not FromBak then
+    FIniSource := Source;
+  Ini := TMemIniFile.Create(Source);
   try
     Theme := TAppTheme(Ini.ReadInteger('Main', 'Theme', Ord(atSystem)));
     WindowMaterial := MaterialForWindows(TWindowMaterial(EnsureRange(
@@ -572,16 +688,20 @@ begin
     begin
       DockSeedPending := False;
       DockAlign := TDockAlign(EnsureRange(Ini.ReadInteger('Dock', 'Align', 0), 0, 2));
+      SetSessionHold(False);
     end
     else
     begin
+      { Секции Dock в прочитанном файле нет — флаг посева не сбрасываем. }
       DockSeedPending := True;
       DockAlign := daCenter;
+      SetSessionHold(True);
     end;
     DockShowSeparators := StrToBoolDef(Ini.ReadString('Dock', 'ShowSeps', '1'), True);
 
     AutoStart := StrToBoolDef(Ini.ReadString('Behavior', 'AutoStart', '0'), False);
     SingleInstance := StrToBoolDef(Ini.ReadString('Behavior', 'SingleInstance', '1'), True);
+    PanelAnim := TPanelAnim(EnsureRange(Ini.ReadInteger('Behavior', 'PanelAnim', 0), 0, 4));
     if Ini.ValueExists('Update', 'Repo') then
       UpdateRepo := Trim(Ini.ReadString('Update', 'Repo', ''))
     else
@@ -656,22 +776,42 @@ begin
   end;
 end;
 
-procedure UpdateIni(const AFile: string; const AEdit: TProc<TCustomIniFile>);
+function UpdateIni(const AFile: string; const AEdit: TProc<TCustomIniFile>): Boolean;
 var
   Ini: TMemIniFile;
+  Tmp, Bak, LoadFrom: string;
 begin
-  { Один раз прочитали файл, поправили в памяти, один раз записали.
-    TIniFile на каждый ключ зовёт WritePrivateProfileString и переписывает файл. }
+  { Один раз прочитали файл и поправили в памяти. На диск пишем только tmp.
+    Обрыв оставляет основной файл целым. TIniFile на каждый ключ переписывал бы его. }
+  Result := False;
+  if (AFile = '') or not Assigned(AEdit) then
+    Exit;
   if GSettingsSaveLock <> nil then
     GSettingsSaveLock.Enter;
   try
-    Ini := TMemIniFile.Create(AFile);
+    Tmp := AFile + '.tmp';
+    Bak := AFile + '.bak';
+    { Порванный основной не база для правки: иначе секции из bak пропадут. }
+    LoadFrom := AFile;
+    if not IniHasSection(AFile, 'Main') and IniHasSection(Bak, 'Main') then
+      LoadFrom := Bak;
+    Ini := TMemIniFile.Create(LoadFrom);
     try
       AEdit(Ini);
+      Ini.Rename(Tmp, False);
       Ini.UpdateFile;
     finally
       Ini.Free;
     end;
+    if not TmpIniReady(Tmp) then
+      Exit;
+    if not MoveIniOver(Tmp, AFile) then
+      Exit;
+    try
+      TFile.Copy(AFile, Bak, True);
+    except
+    end;
+    Result := True;
   finally
     if GSettingsSaveLock <> nil then
       GSettingsSaveLock.Leave;
@@ -685,6 +825,8 @@ var
   Fn: string;
   I, N: Integer;
 begin
+  if SessionHeld then
+    Exit;
   if not DockSeedPending then
     Exit;
   N := 0;
@@ -720,7 +862,7 @@ begin
     Fn := FIniSource
   else
     Fn := FFileName;
-  UpdateIni(Fn,
+  if UpdateIni(Fn,
     procedure(Ini: TCustomIniFile)
     var
       J: Integer;
@@ -737,8 +879,8 @@ begin
         Ini.WriteString('Dock', 'Icon' + IntToStr(J), '');
         Ini.WriteString('Dock', 'IconLock' + IntToStr(J), '0');
       end;
-    end);
-  DockSeedPending := False;
+    end) then
+    DockSeedPending := False;
 end;
 
 procedure SetSettingsIniOverride(const APath: string);
@@ -824,11 +966,12 @@ end;
 
 procedure WriteFontPhrase(const AText: string);
 begin
-  UpdateIni(FontIniPath,
+  if UpdateIni(FontIniPath,
     procedure(Ini: TCustomIniFile)
     begin
       Ini.WriteString('Font', 'Phrase', AText);
-    end);
+    end) then
+    SetSessionHold(False);
 end;
 
 function SingleInstanceWanted: Boolean;
@@ -856,12 +999,13 @@ begin
   Fn := FFileName;
   Auto := AutoStart;
   Single := SingleInstance;
-  UpdateIni(Fn,
+  if UpdateIni(Fn,
     procedure(Ini: TCustomIniFile)
     begin
       Ini.WriteString('Behavior', 'AutoStart', IniBoolStr(Auto));
       Ini.WriteString('Behavior', 'SingleInstance', IniBoolStr(Single));
-    end);
+    end) then
+    SetSessionHold(False);
 end;
 
 procedure TAppSettings.SaveNetwork;
@@ -871,12 +1015,13 @@ begin
   Fn := FFileName;
   Subnet := NetworkLastSubnet;
   Hist := NetworkHistory;
-  UpdateIni(Fn,
+  if UpdateIni(Fn,
     procedure(Ini: TCustomIniFile)
     begin
       Ini.WriteString('Network', 'LastSubnet', Subnet);
       Ini.WriteString('Network', 'History', Hist);
-    end);
+    end) then
+    SetSessionHold(False);
 end;
 
 type
@@ -919,12 +1064,14 @@ type
     DockIconLocked: TArray<Boolean>;
     AutoStart: Boolean;
     SingleInstance: Boolean;
+    PanelAnim: TPanelAnim;
     UpdateRepo: string;
     UpdateAuto: Boolean;
     UpdatePrerelease: Boolean;
     UpdateSkip: string;
     UpdateLastCheck: string;
     FileOpMode: TFileOpMode;
+    ReleaseHold: Boolean;
   end;
 
 procedure WriteDockKeys(Ini: TCustomIniFile; AWithAlign: Boolean; AAlign: Integer;
@@ -1006,6 +1153,7 @@ begin
   Result.DockIconLocked := Copy(S.DockIconLocked);
   Result.AutoStart := S.AutoStart;
   Result.SingleInstance := S.SingleInstance;
+  Result.PanelAnim := S.PanelAnim;
   Result.UpdateRepo := S.UpdateRepo;
   Result.UpdateAuto := S.UpdateAuto;
   Result.UpdatePrerelease := S.UpdatePrerelease;
@@ -1014,9 +1162,9 @@ begin
   Result.FileOpMode := S.FileOpMode;
 end;
 
-procedure WritePrefs(Snap: TPrefsSnap);
+function WritePrefs(Snap: TPrefsSnap): Boolean;
 begin
-  UpdateIni(Snap.FileName,
+  Result := UpdateIni(Snap.FileName,
     procedure(Ini: TCustomIniFile)
     begin
       Ini.WriteInteger('Main', 'Theme', Ord(Snap.Theme));
@@ -1059,6 +1207,7 @@ begin
           Snap.DockIcons, Snap.DockIconLocked);
       Ini.WriteString('Behavior', 'AutoStart', IniBoolStr(Snap.AutoStart));
       Ini.WriteString('Behavior', 'SingleInstance', IniBoolStr(Snap.SingleInstance));
+      Ini.WriteInteger('Behavior', 'PanelAnim', Ord(Snap.PanelAnim));
       Ini.WriteString('Update', 'Repo', Snap.UpdateRepo);
       Ini.WriteString('Update', 'Auto', IniBoolStr(Snap.UpdateAuto));
       if Snap.UpdatePrerelease then
@@ -1077,7 +1226,8 @@ var
 begin
   Snap := CapturePrefs(Self);
   try
-    WritePrefs(Snap);
+    if WritePrefs(Snap) then
+      SetSessionHold(False);
   finally
     Snap.Free;
   end;
@@ -1107,6 +1257,8 @@ var
   Kinds: TArray<Integer>;
   Locks: TArray<Boolean>;
 begin
+  if SessionHeld then
+    Exit;
   Fn := FFileName;
   Active := ActivePanel;
   Hist := string.Join(#9, SearchHistory);
@@ -1156,6 +1308,8 @@ var
   Kinds: TArray<Integer>;
   Locks: TArray<Boolean>;
 begin
+  if SessionHeld then
+    Exit;
   Fn := FFileName;
   Active := ActivePanel;
   Hist := string.Join(#9, SearchHistory);
@@ -1205,11 +1359,12 @@ var
 begin
   Fn := FFileName;
   Hist := string.Join(#9, SearchHistory);
-  UpdateIni(Fn,
+  if UpdateIni(Fn,
     procedure(Ini: TCustomIniFile)
     begin
       Ini.WriteString('Main', 'SearchHistory', Hist);
-    end);
+    end) then
+    SetSessionHold(False);
 end;
 
 procedure TAppSettings.SaveDockAsync;
@@ -1239,12 +1394,13 @@ begin
     procedure
     begin
       try
-        UpdateIni(Fn,
+        if UpdateIni(Fn,
           procedure(Ini: TCustomIniFile)
           begin
             WriteDockKeys(Ini, True, AlignOrd, Seps, Items, Xs, Kinds, Caps,
               Icons, Locks);
-          end);
+          end) then
+          SetSessionHold(False);
       except
       end;
     end).Start;
@@ -1297,8 +1453,9 @@ begin
       begin
         try
           try
-            WritePrefs(Snap);
-            OK := True;
+            OK := WritePrefs(Snap);
+            if OK and Snap.ReleaseHold then
+              SetSessionHold(False);
           except
             OK := False;
           end;
@@ -1337,15 +1494,24 @@ begin
 end;
 
 procedure TAppSettings.SaveAsync;
+begin
+  SaveAsync(True);
+end;
+
+procedure TAppSettings.SaveAsync(AExplicit: Boolean);
 var
   Snap: TPrefsSnap;
   Start: Boolean;
 begin
+  if (not AExplicit) and SessionHeld then
+    Exit;
   Snap := CapturePrefs(Self);
+  Snap.ReleaseHold := AExplicit;
   if FPrefsLock = nil then
   begin
     try
-      WritePrefs(Snap);
+      if WritePrefs(Snap) and AExplicit then
+        SetSessionHold(False);
     finally
       Snap.Free;
     end;

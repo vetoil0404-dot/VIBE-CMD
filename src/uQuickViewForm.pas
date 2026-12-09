@@ -18,8 +18,10 @@ type
   private
     FPreview: TFilePreview;
     FDark: Boolean;
+    FSizing: Boolean;
     procedure ApplyNativeChrome;
     procedure PreviewDiskChanged(Sender: TObject);
+    procedure KeepMediaWidth(Sender: TObject);
   protected
     procedure CreateHandle; override;
     procedure DoShow; override;
@@ -45,6 +47,9 @@ begin
   inherited CreateNew(AOwner);
   Width := 960;
   Height := 720;
+  { Поля превью 8+8 и рамка окна. Уже этого полоса прячет кадр или «Сохранить». }
+  Constraints.MinWidth := MediaChromeMinWidth + 32;
+  OnResize := KeepMediaWidth;
   BorderStyle := TFmxFormBorderStyle.Sizeable;
   BorderIcons := [TBorderIcon.biSystemMenu, TBorderIcon.biMaximize, TBorderIcon.biMinimize];
   Caption := L('qv.title');
@@ -61,6 +66,28 @@ end;
 procedure TQuickViewForm.PreviewDiskChanged(Sender: TObject);
 begin
   NotifyPreviewSaved(Sender);
+end;
+
+procedure TQuickViewForm.KeepMediaWidth(Sender: TObject);
+var
+  Need, Gap: Single;
+begin
+  if FSizing or not Assigned(FPreview) then
+    Exit;
+  Need := MediaChromeMinWidth;
+  if FPreview.Width + 0.5 >= Need then
+    Exit;
+  Gap := Need - FPreview.Width;
+  if Gap < 1 then
+    Exit;
+  FSizing := True;
+  try
+    if Constraints.MinWidth < Width + Gap then
+      Constraints.MinWidth := Width + Gap;
+    Width := Round(Width + Gap);
+  finally
+    FSizing := False;
+  end;
 end;
 
 procedure TQuickViewForm.ApplyNativeChrome;

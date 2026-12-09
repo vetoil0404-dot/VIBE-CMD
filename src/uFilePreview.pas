@@ -341,6 +341,7 @@ type
     FTrimMovedHead: Boolean;
     FExporting: Boolean;
     FMediaPaused: Boolean;
+    FMediaAtEnd: Boolean;
     FMediaClockMs: Cardinal;
     FPosHoldUntil: Cardinal;
     FVideoClickPending: Boolean;
@@ -672,6 +673,7 @@ type
     function SaveTargetPath: string;
     procedure ShowMediaChrome(AAudio: Boolean);
     procedure HideMediaChrome;
+    procedure ParkAtFirstMarker;
     procedure MediaPlayClick(Sender: TObject);
     procedure MediaSaveClick(Sender: TObject);
     procedure MediaSaveFrameClick(Sender: TObject);
@@ -770,6 +772,9 @@ type
     function HandleFontKey(var Key: Word; Shift: TShiftState): Boolean;
   end;
 
+{ Ширина QV, при которой на полосе помещаются время, старт, ползунок, кадр и сохранить. }
+function MediaChromeMinWidth: Single;
+
 implementation
 
 uses
@@ -778,6 +783,21 @@ uses
   FMX.Platform,
   FMX.Skia.Canvas, uQuickViewForm, uDeps
   {$IFDEF MSWINDOWS}, Winapi.ShLwApi, SHDocVw, Winapi.EdgeUtils{$ENDIF};
+
+const
+  MediaPlayW = 96;
+  MediaTimeW = 108;
+  MediaFrameW = 36;
+  MediaSaveW = 128;
+  MediaSeekMin = 96;
+
+function MediaChromeMinWidth: Single;
+begin
+  { Старт 96 и поля 2+2, время 108, ползунок не уже 96,
+    кадр 36 и поля 4+2, сохранить 128 и поля 8+2. }
+  Result := (MediaPlayW + 4) + MediaTimeW + MediaSeekMin +
+    (MediaFrameW + 6) + (MediaSaveW + 10);
+end;
 
 function LBreak(const AKey: string): string;
 begin
@@ -1452,25 +1472,25 @@ begin
   FMediaBar.Align := TAlignLayout.Bottom;
   FMediaBar.Height := 48;
   FMediaBar.Visible := False;
-  FBtnPlay := CreateFluentButton(Self, FMediaBar, #$E768, '', fbkStandard, 96, MediaPlayClick);
+  FBtnPlay := CreateFluentButton(Self, FMediaBar, #$E768, '', fbkStandard, MediaPlayW, MediaPlayClick);
   FBtnPlay.SetCaption(L('qv.start'));
   FBtnPlay.Align := TAlignLayout.Left;
   FTimeText := TText.Create(Self);
   FTimeText.Parent := FMediaBar;
   FTimeText.Align := TAlignLayout.Left;
-  FTimeText.Width := 108;
+  FTimeText.Width := MediaTimeW;
   FTimeText.HitTest := False;
   ApplyFluentText(FTimeText, 12, False);
   FTimeText.TextSettings.HorzAlign := TTextAlign.Center;
   FTimeText.TextSettings.VertAlign := TTextAlign.Center;
   FTimeText.Text := '00:00 / 00:00';
-  FBtnSaveFrame := CreateFluentButton(Self, FMediaBar, #$E722, '', fbkSubtle, 36, MediaSaveFrameClick);
+  FBtnSaveFrame := CreateFluentButton(Self, FMediaBar, #$E722, '', fbkSubtle, MediaFrameW, MediaSaveFrameClick);
   FBtnSaveFrame.Align := TAlignLayout.Right;
   FBtnSaveFrame.Margins.Left := 4;
   TrHint(FBtnSaveFrame, 'qv.framehint');
   FBtnSaveFrame.ShowHint := True;
   FBtnSaveFrame.Visible := False;
-  FBtnSaveClip := CreateFluentButton(Self, FMediaBar, #$E74E, '', fbkAccent, 128, MediaSaveClick);
+  FBtnSaveClip := CreateFluentButton(Self, FMediaBar, #$E74E, '', fbkAccent, MediaSaveW, MediaSaveClick);
   TrButton(FBtnSaveClip, 'qv.save');
   FBtnSaveClip.Align := TAlignLayout.Right;
   FBtnSaveClip.Margins.Left := 8;
@@ -1982,6 +2002,7 @@ var
 begin
   if FDestroying or not FIsVideo or FIsAudio or (ADir = 0) then
     Exit;
+  FMediaAtEnd := False;
   Dur := FMediaDur;
   if Dur <= 0.05 then
     Exit;
@@ -2158,12 +2179,30 @@ begin
   end;
 end;
 
+procedure TFilePreview.ParkAtFirstMarker;
+begin
+  { Конец файла или конечный маркер: пауза и ползунок на первом маркере.
+    Seek сам снимает паузу, если плеер ещё шёл, поэтому пауза — после Seek. }
+  FMediaAtEnd := True;
+  FMediaPaused := True;
+  FMediaPos := FTrimA;
+  FPosHoldUntil := TThread.GetTickCount + 600;
+  {$IFDEF MSWINDOWS}
+  if Assigned(FMpv) then
+  begin
+    FMpv.Seek(FTrimA);
+    FMpv.SetPaused(True);
+  end;
+  {$ENDIF}
+end;
+
 procedure TFilePreview.SyncTick(Sender: TObject);
 var
   NowMs: Cardinal;
-  Dt: Double;
+  Dt, Prev: Double;
   EngPos: Double;
   Wait: Cardinal;
+  Hold, Range, AtEnd: Boolean;
 begin
   {$IFDEF MSWINDOWS}
   if FUsingNative or FUsingMpv then
@@ -2210,44 +2249,46 @@ begin
     end;
     if FSeekDrag <> 1 then
     begin
+      Prev := FMediaPos;
+      Hold := (FPosHoldUntil <> 0) and (NowMs < FPosHoldUntil);
 {$IFDEF MSWINDOWS}
       if Assigned(FMpv) and FMpv.HasEngine then
       begin
         EngPos := FMpv.Duration;
         if EngPos > 0.05 then
           FMediaDur := EngPos;
-        if ((FPosHoldUntil = 0) or (NowMs >= FPosHoldUntil)) and
-           not FTrimMovedHead then
+        if not Hold and not FTrimMovedHead and not FMediaAtEnd then
           FMediaPos := FMpv.Position;
-        if (FMediaDur > 0.2) and (FMediaPos >= FMediaDur - 0.08) and
-           ((FPosHoldUntil = 0) or (NowMs >= FPosHoldUntil)) then
-          FMediaPaused := True;
       end
       else
 {$ENDIF}
-      if not FMediaPaused and not FTrimMovedHead then
+      if not FMediaPaused and not FTrimMovedHead and not Hold then
         FMediaPos := FMediaPos + Dt;
-      { Пока маркер тянут или ролик на паузе, границы не подтягивают ползунок. }
-      if (FSeekDrag = 0) and not FMediaPaused then
+      if FMediaAtEnd and (FSeekDrag = 0) and not FTrimMovedHead then
+        FMediaPos := FTrimA
+      else if (FSeekDrag = 0) and not FMediaPaused and not FTrimMovedHead and
+         not Hold then
       begin
-        if FTrimB > FTrimA + 0.05 then
+        Range := FTrimB > FTrimA + 0.05;
+        { Плеер на конце часто сам отдаёт 0. Это тоже конец, не начало дорожки. }
+        AtEnd := (Range and (FMediaPos >= FTrimB - 0.05)) or
+          ((FMediaDur > 0.2) and (FMediaPos >= FMediaDur - 0.08)) or
+          ((FMediaDur > 0.2) and (Prev > FMediaPos + 0.35) and
+           (FMediaPos < FTrimA + 0.12) and
+           ((Prev >= FMediaDur - 0.45) or (Range and (Prev >= FTrimB - 0.45))));
+        if AtEnd or ((FMediaDur > 0) and (FMediaPos > FMediaDur)) then
+          ParkAtFirstMarker
+        else if Range and (FMediaPos < FTrimA) then
         begin
-          if FMediaPos < FTrimA then
-            FMediaPos := FTrimA;
-          if FMediaPos >= FTrimB then
+          FMediaPos := FTrimA;
+          if Prev < FTrimA - 0.03 then
           begin
-            FMediaPos := FTrimB;
-            FMediaPaused := True;
+            FPosHoldUntil := NowMs + 600;
 {$IFDEF MSWINDOWS}
             if Assigned(FMpv) then
-              FMpv.SetPaused(True);
+              FMpv.Seek(FTrimA);
 {$ENDIF}
           end;
-        end
-        else if (FMediaDur > 0) and (FMediaPos > FMediaDur) then
-        begin
-          FMediaPos := FMediaDur;
-          FMediaPaused := True;
         end;
       end;
     end;
@@ -8624,6 +8665,7 @@ begin
   FTrimB := 0;
   FSeekDrag := 0;
   FMediaPaused := False;
+  FMediaAtEnd := False;
   FVideoClickPending := False;
   FFrameStep := 0;
   if not AAudio then
@@ -8717,6 +8759,7 @@ begin
   FIsAudio := False;
   FIsVideo := False;
   FFrameStep := 0;
+  FMediaAtEnd := False;
   FSeekDrag := 0;
   FMediaDur := 0;
   FMediaPos := 0;
@@ -8747,15 +8790,18 @@ begin
   FMediaPaused := not FMediaPaused;
   if not FMediaPaused then
   begin
-    { Конец ролика или стоп на конечной метке — старт снова с начальной. }
-    if ((FMediaDur > 0.2) and (FMediaPos >= FMediaDur - 0.08)) or
-       ((FTrimB > FTrimA + 0.05) and (FMediaPos >= FTrimB - 0.05)) then
+    { Конец ролика уже стоит на первом маркере. Повторный старт — с него же. }
+    if FMediaAtEnd or
+       ((FMediaDur > 0.2) and (FMediaPos >= FMediaDur - 0.08)) or
+       ((FTrimB > FTrimA + 0.05) and
+        ((FMediaPos >= FTrimB - 0.05) or (FMediaPos < FTrimA))) then
     begin
       FMediaPos := FTrimA;
       FPosHoldUntil := TThread.GetTickCount + 600;
       if Assigned(FMpv) then
         FMpv.Seek(FMediaPos);
     end;
+    FMediaAtEnd := False;
   end;
   if Assigned(FMpv) then
     FMpv.SetPaused(FMediaPaused);
@@ -9373,7 +9419,10 @@ begin
   if FTrimB > FTrimA then
     FMediaPos := EnsureRange(FMediaPos, FTrimA, FTrimB);
   if Abs(FMediaPos - OldPos) > 0.0005 then
+  begin
     FTrimMovedHead := True;
+    FMediaAtEnd := False;
+  end;
 end;
 
 procedure TFilePreview.PaintWave(Sender: TObject; Canvas: TCanvas);
@@ -9558,6 +9607,7 @@ begin
     FSeekDrag := 1;
   if FSeekDrag = 1 then
   begin
+    FMediaAtEnd := False;
     T := XToMediaTime(X, W);
     if FTrimB > FTrimA + 0.05 then
       T := EnsureRange(T, FTrimA, FTrimB);
@@ -9658,7 +9708,7 @@ begin
   begin
     D := FMpv.Duration;
     Eng := FMpv.Position;
-    if (FSeekDrag <> 1) and not FTrimMovedHead and
+    if (FSeekDrag <> 1) and not FTrimMovedHead and not FMediaAtEnd and
        ((FPosHoldUntil = 0) or (TThread.GetTickCount >= FPosHoldUntil)) then
       FMediaPos := Eng;
     if D <= 0 then
@@ -9677,6 +9727,12 @@ begin
     end;
   end;
   {$ENDIF}
+  if FMediaAtEnd and (FSeekDrag = 0) and not FTrimMovedHead then
+    FMediaPos := FTrimA
+  else if (FSeekDrag = 0) and not FTrimMovedHead and not FMediaPaused and
+     (FTrimB > FTrimA + 0.05) and
+     ((FPosHoldUntil = 0) or (TThread.GetTickCount >= FPosHoldUntil)) then
+    FMediaPos := EnsureRange(FMediaPos, FTrimA, FTrimB);
   if Assigned(FBtnPlay) then
     if FMediaPaused then
     begin

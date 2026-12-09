@@ -18,7 +18,12 @@ type
   TFileOpPhase = (opIdle, opScan, opReady, opRun, opPaused, opDone, opCancel, opFail);
 
   TConflictChoice = (ccOverwrite, ccSkip, ccAutoRename, ccOverwriteAll,
-    ccSkipAll, ccOverwriteOlder, ccCancel, ccDefer);
+    ccSkipAll, ccOverwriteOlder, ccCancel, ccDefer, ccRenameExisting);
+
+  { Правило на всю операцію. Нове вікно завжди починає з ocrAsk.
+    Між запусками не зберігається. }
+  TOpConflictRule = (ocrAsk, ocrReplaceAll, ocrSkipAll, ocrReplaceOlder,
+    ocrRenameNew, ocrRenameExisting);
 
   TFileOpProgress = record
     Phase: TFileOpPhase;
@@ -80,6 +85,7 @@ type
     FSkipAll: Boolean;
     FAutoRename: Boolean;
     FOverwriteOlder: Boolean;
+    FConflictRule: TOpConflictRule;
     FErrorList: TStringList;
     FElevate: TStringList;
     FElevateFiles: TList<Integer>;
@@ -101,12 +107,22 @@ type
     FDeferred: TList<TConflictItem>;
     FDeferredRoots: TStringList;
     FArchiveBatched: Boolean;
+    FViewKeep: IInterface;
+    FShellBase: Integer;
+    FShellSpan: Integer;
+    procedure TouchView;
+    procedure NoteShellWork(ADone, ATotal: UInt64);
     procedure NotifyItem(const APath: string; AStatus: TOpItemStatus);
     procedure SetPhase(APhase: TFileOpPhase; const AStatus: string);
     procedure Publish(const AFile: string; AFileDone, AFileTotal: Int64);
     procedure AddBytes(ADelta: Int64);
     procedure CheckWait;
     procedure ScanPath(const APath: string; var AFiles: Integer; var ABytes: Int64);
+    { Снимок сканера. Не уменьшает уже известный итог. }
+    procedure PublishTotals(AFiles: Integer; ABytes: Int64);
+    { Под FLock. Текущий файл даёт знаменатель, если сканер вернул 0. }
+    procedure NoteFloor(AFileBytes: Int64);
+    procedure EnsureFiles(AExtra: Integer);
     procedure ProcessPath(const ASrc, ADestDir: string);
     function CopyOneFile(const ASrc, ADst: string): Boolean;
     procedure CopyOneDir(const ASrc, ADst: string; AMove: Boolean);
@@ -127,7 +143,12 @@ type
     function DecideConflict(const ASrc, ADst: string): TConflictChoice;
     function DecideConflictKnown(const ASrc, ADst: string; ASrcSize, ADstSize: Int64;
       ASrcTime, ADstTime: TDateTime): TConflictChoice;
+    function TakeConflictRule(ASrcTime, ADstTime: TDateTime;
+      out AChoice: TConflictChoice): Boolean;
     function UniqueName(const APath: string): string;
+    function MoveExistingAside(const APath: string): Boolean;
+    procedure SkipExistingDir(const ASrc: string);
+    procedure SetConflictRule(ARule: TOpConflictRule);
     function IsIntoSelf(const ASrc, ADstDir: string): Boolean;
     function SameVolume(const A, B: string): Boolean;
     procedure RememberConflict(const ASrc, ADst: string);
@@ -137,6 +158,9 @@ type
     procedure DeleteArchiveBatch;
     procedure Run;
   public
+    { UI забирает снимок сам. Таймер формы в очереди Windows голодает,
+      пока панель принимает живые правки. }
+    OnView: TProc<TFileOpProgress>;
     OnConflict: TFileOpConflictProc;
     OnBatchConflict: TFileOpBatchConflictFunc;
     OnDone: TFileOpDoneProc;
@@ -162,6 +186,7 @@ type
     property SpecialCopy: TProc<string, string> read FSpecialCopy write FSpecialCopy;
     property BatchWork: TProc read FBatchWork write FBatchWork;
     property DeferConflicts: Boolean read FDeferConflicts write FDeferConflicts;
+    property ConflictRule: TOpConflictRule read FConflictRule write SetConflictRule;
     property WaitingConflict: Boolean read FWaitingConflict;
     property Conflict: TFileOpConflictInfo read FConflict;
     property Permanent: Boolean read FPermanent;
@@ -575,10 +600,109 @@ begin
     Result := Lf('op.eta.hm', [S div 3600, (S mod 3600) div 60]);
 end;
 
+type
+  TViewBox = class(TInterfacedObject)
+  private
+    FLock: TCriticalSection;
+    FSnap: TFileOpProgress;
+    FCb: TProc<TFileOpProgress>;
+    FQueued: Boolean;
+    FDead: Boolean;
+    FLastApply: Cardinal;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Post(const ASnap: TFileOpProgress; const ACb: TProc<TFileOpProgress>);
+    procedure Kill;
+  end;
+
+constructor TViewBox.Create;
+begin
+  inherited Create;
+  FLock := TCriticalSection.Create;
+end;
+
+destructor TViewBox.Destroy;
+begin
+  FCb := nil;
+  FLock.Free;
+  inherited;
+end;
+
+procedure TViewBox.Kill;
+begin
+  FLock.Enter;
+  try
+    FDead := True;
+    FCb := nil;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TViewBox.Post(const ASnap: TFileOpProgress;
+  const ACb: TProc<TFileOpProgress>);
+var
+  DoQueue: Boolean;
+  Keep: IInterface;
+  Wait: Integer;
+  Elapsed: Cardinal;
+begin
+  { Один кадр в полёте, не чаще ~12 Гц. Иначе WM_NULL от каждого мегабайта
+    не отпускает очередь, и окно не получает ни таймер, ни WM_PAINT. }
+  DoQueue := False;
+  Wait := 0;
+  FLock.Enter;
+  try
+    if FDead then
+      Exit;
+    FSnap := ASnap;
+    FCb := ACb;
+    if FQueued then
+      Exit;
+    FQueued := True;
+    DoQueue := True;
+    if FLastApply <> 0 then
+    begin
+      Elapsed := GetTickCount - FLastApply;
+      if Elapsed < 80 then
+        Wait := 80 - Integer(Elapsed);
+    end;
+  finally
+    FLock.Leave;
+  end;
+  if not DoQueue then
+    Exit;
+  Keep := Self;
+  TThread.ForceQueue(nil,
+    procedure
+    var
+      Snap: TFileOpProgress;
+      Proc: TProc<TFileOpProgress>;
+    begin
+      if Keep = nil then
+        Exit;
+      FLock.Enter;
+      try
+        FQueued := False;
+        FLastApply := GetTickCount;
+        if FDead then
+          Exit;
+        Snap := FSnap;
+        Proc := FCb;
+      finally
+        FLock.Leave;
+      end;
+      if Assigned(Proc) then
+        Proc(Snap);
+    end, Wait);
+end;
+
 constructor TFileOpEngine.Create(AKind: TFileOpKind; const ASources: TArray<string>;
   const ADest: string; APermanent: Boolean);
 begin
   inherited Create;
+  FViewKeep := TViewBox.Create;
   FKind := AKind;
   FSources := Copy(ASources);
   FDest := ADest;
@@ -601,10 +725,16 @@ end;
 destructor TFileOpEngine.Destroy;
 begin
   Cancel;
+  OnView := nil;
   if Assigned(FThread) then
   begin
     FThread.WaitFor;
     FreeAndNil(FThread);
+  end;
+  if FViewKeep <> nil then
+  begin
+    TViewBox(FViewKeep).Kill;
+    FViewKeep := nil;
   end;
   FreeAndNil(FConflictEvent);
   FreeAndNil(FPauseEvent);
@@ -627,6 +757,55 @@ begin
   finally
     FLock.Leave;
   end;
+  TouchView;
+end;
+
+procedure TFileOpEngine.TouchView;
+var
+  Snap: TFileOpProgress;
+  Cb: TProc<TFileOpProgress>;
+begin
+  if (FViewKeep = nil) or not Assigned(OnView) then
+    Exit;
+  Cb := OnView;
+  FLock.Enter;
+  try
+    Snap := FSnap;
+  finally
+    FLock.Leave;
+  end;
+  TViewBox(FViewKeep).Post(Snap, Cb);
+end;
+
+procedure TFileOpEngine.NoteShellWork(ADone, ATotal: UInt64);
+var
+  Shown, Span: Integer;
+  Part: Double;
+begin
+  if (ATotal = 0) or (ADone > ATotal) or (FShellSpan < 1) then
+    Exit;
+  Part := ADone / ATotal;
+  FLock.Enter;
+  try
+    Span := FShellSpan;
+    if ADone >= ATotal then
+      Shown := Span
+    else
+    begin
+      Shown := Round(Span * Part);
+      if Shown >= Span then
+        Shown := Span - 1;
+      if (Shown < 1) and (ADone > 0) then
+        Shown := 1;
+    end;
+    if FShellBase + Shown > FSnap.FilesDone then
+      FSnap.FilesDone := FShellBase + Shown;
+    if FSnap.FilesTotal < FSnap.FilesDone then
+      FSnap.FilesTotal := FSnap.FilesDone;
+  finally
+    FLock.Leave;
+  end;
+  TouchView;
 end;
 
 procedure TFileOpEngine.Publish(const AFile: string; AFileDone, AFileTotal: Int64);
@@ -638,9 +817,11 @@ begin
     FSnap.SourcePath := AFile;
     FSnap.FileBytesDone := AFileDone;
     FSnap.FileBytesTotal := AFileTotal;
+    NoteFloor(AFileTotal);
   finally
     FLock.Leave;
   end;
+  TouchView;
 end;
 
 procedure TFileOpEngine.AddBytes(ADelta: Int64);
@@ -672,6 +853,7 @@ begin
   finally
     FLock.Leave;
   end;
+  TouchView;
 end;
 
 procedure TFileOpEngine.CheckWait;
@@ -789,56 +971,155 @@ begin
   FConflictEvent.SetEvent;
 end;
 
+procedure TFileOpEngine.PublishTotals(AFiles: Integer; ABytes: Int64);
+begin
+  FLock.Enter;
+  try
+    if AFiles > FSnap.FilesTotal then
+      FSnap.FilesTotal := AFiles;
+    if ABytes > FSnap.TotalBytesTotal then
+    begin
+      FSnap.TotalBytesTotal := ABytes;
+      FSnap.MeasuredBytes := ABytes;
+    end;
+  finally
+    FLock.Leave;
+  end;
+  TouchView;
+end;
+
+procedure TFileOpEngine.NoteFloor(AFileBytes: Int64);
+var
+  Need: Int64;
+begin
+  if FSnap.FilesTotal < FSnap.FilesDone then
+    FSnap.FilesTotal := FSnap.FilesDone;
+  if (FSnap.SourcePath <> '') and (FSnap.FilesTotal <= FSnap.FilesDone) then
+    FSnap.FilesTotal := FSnap.FilesDone + 1;
+  if AFileBytes <= 0 then
+    Exit;
+  Need := FSnap.TotalBytesDone + AFileBytes - FSnap.FileBytesDone;
+  if Need < AFileBytes then
+    Need := AFileBytes;
+  if FSnap.TotalBytesTotal < Need then
+  begin
+    FSnap.TotalBytesTotal := Need;
+    if FSnap.MeasuredBytes < Need then
+      FSnap.MeasuredBytes := Need;
+  end;
+end;
+
+procedure TFileOpEngine.EnsureFiles(AExtra: Integer);
+begin
+  if AExtra < 1 then
+    Exit;
+  FLock.Enter;
+  try
+    if FSnap.FilesTotal < FSnap.FilesDone + AExtra then
+      FSnap.FilesTotal := FSnap.FilesDone + AExtra;
+  finally
+    FLock.Leave;
+  end;
+  TouchView;
+end;
+
 procedure TFileOpEngine.ScanPath(const APath: string; var AFiles: Integer; var ABytes: Int64);
 var
   Af: Integer;
-  Ab: Int64;
+  Ab, Sz: Int64;
   SR: TSearchRec;
-  Full: string;
+  Full, Path: string;
   RC: Integer;
-begin
-  CheckWait;
-  RC := System.SysUtils.FindFirst(TPath.Combine(APath, '*.*'), faAnyFile, SR);
-  if RC = 0 then
-  try
-    repeat
-      CheckWait;
-      if (SR.Name = '.') or (SR.Name = '..') then
-        Continue;
-      Full := TPath.Combine(APath, SR.Name);
-      if (SR.Attr and faDirectory) <> 0 then
-        ScanPath(Full, AFiles, ABytes)
-      else
-      begin
-        Inc(AFiles);
-        Inc(ABytes, SR.Size);
-      end;
-    until System.SysUtils.FindNext(SR) <> 0;
-  finally
-    System.SysUtils.FindClose(SR);
-  end
-  else if (not IsRemotePath(APath)) and TFile.Exists(APath) then
+  Attr: DWORD;
+  Known, IsDir: Boolean;
+
+  procedure CountFile(ASize: Int64);
   begin
     Inc(AFiles);
+    if ASize > 0 then
+      Inc(ABytes, ASize);
+    { Пока идёт обход, окно уже показывает растущий итог, а не 0 / 0. }
+    if (AFiles mod 48) = 0 then
+      PublishTotals(AFiles, ABytes);
+  end;
+
+begin
+  CheckWait;
+  Path := ExcludeTrailingPathDelimiter(APath);
+  if Path = '' then
+    Exit;
+
+  { Сначала файл или каталог. FindFirst(файл\*) на локальном диске
+    не должен «успеть» пустым списком и обнулить итог. Сеть и локальный
+    диск считаются одинаково. }
+  Known := False;
+  IsDir := False;
+  Attr := INVALID_FILE_ATTRIBUTES;
+{$IFDEF MSWINDOWS}
+  Attr := GetFileAttributes(PChar(Path));
+  Known := Attr <> INVALID_FILE_ATTRIBUTES;
+  if Known then
+    IsDir := (Attr and FILE_ATTRIBUTE_DIRECTORY) <> 0;
+{$ENDIF}
+  if not Known and not IsRemotePath(Path) then
+  begin
+    IsDir := TDirectory.Exists(Path);
+    Known := IsDir or TFile.Exists(Path);
+  end;
+
+  if Known and not IsDir then
+  begin
+    Sz := 0;
     try
-      Inc(ABytes, TFile.GetSize(APath));
+      Sz := TFile.GetSize(Path);
     except
+      Sz := 0;
     end;
-  end
-  else if ScanArchivePath(APath, Af, Ab) then
+    CountFile(Sz);
+    Exit;
+  end;
+
+  if IsDir then
+  begin
+    RC := System.SysUtils.FindFirst(IncludeTrailingPathDelimiter(Path) + '*',
+      faAnyFile, SR);
+    if RC = 0 then
+    try
+      repeat
+        CheckWait;
+        if (SR.Name = '.') or (SR.Name = '..') then
+          Continue;
+        Full := IncludeTrailingPathDelimiter(Path) + SR.Name;
+        if (SR.Attr and faDirectory) <> 0 then
+          ScanPath(Full, AFiles, ABytes)
+        else
+          CountFile(SR.Size);
+      until System.SysUtils.FindNext(SR) <> 0;
+    finally
+      System.SysUtils.FindClose(SR);
+    end;
+    Exit;
+  end;
+
+  if ScanArchivePath(Path, Af, Ab) then
   begin
     Inc(AFiles, Af);
     Inc(ABytes, Ab);
+    PublishTotals(AFiles, ABytes);
   end
-  else if IsVirtualShellPath(APath) then
+  else if IsVirtualShellPath(Path) then
   begin
-    var Sz: Int64;
+    Sz := 0;
     Inc(AFiles);
-    if TryShellItemSize(APath, Sz) then
+    if TryShellItemSize(Path, Sz) and (Sz > 0) then
       Inc(ABytes, Sz);
+    PublishTotals(AFiles, ABytes);
   end
-  else if not IsRemotePath(APath) then
+  else if not IsRemotePath(Path) then
+  begin
     Inc(AFiles);
+    PublishTotals(AFiles, ABytes);
+  end;
 end;
 
 function TFileOpEngine.IsIntoSelf(const ASrc, ADstDir: string): Boolean;
@@ -903,6 +1184,83 @@ begin
   until not TFile.Exists(Result) and not TDirectory.Exists(Result);
 end;
 
+procedure TFileOpEngine.SetConflictRule(ARule: TOpConflictRule);
+begin
+  { Комбо головніше за «для всіх» з діалогу папки. }
+  if ARule <> ocrAsk then
+  begin
+    FSkipAll := False;
+    FOverwriteAll := False;
+    FAutoRename := False;
+    FOverwriteOlder := False;
+  end;
+  FConflictRule := ARule;
+end;
+
+function TFileOpEngine.TakeConflictRule(ASrcTime, ADstTime: TDateTime;
+  out AChoice: TConflictChoice): Boolean;
+begin
+  AChoice := ccOverwrite;
+  Result := FConflictRule <> ocrAsk;
+  if not Result then
+    Exit;
+  case FConflictRule of
+    ocrReplaceAll:
+      AChoice := ccOverwrite;
+    ocrSkipAll:
+      AChoice := ccSkip;
+    ocrReplaceOlder:
+      if ASrcTime > ADstTime then
+        AChoice := ccOverwrite
+      else
+        AChoice := ccSkip;
+    ocrRenameNew:
+      AChoice := ccAutoRename;
+    ocrRenameExisting:
+      AChoice := ccRenameExisting;
+  else
+    Result := False;
+  end;
+end;
+
+procedure ClearReadonly(const APath: string); forward;
+
+function TFileOpEngine.MoveExistingAside(const APath: string): Boolean;
+var
+  Alt: string;
+begin
+  if TDirectory.Exists(APath) then
+    Exit(False);
+  if not TFile.Exists(APath) then
+    Exit(True);
+  Alt := UniqueName(APath);
+  ClearReadonly(APath);
+  Result := RenameFile(APath, Alt);
+  if not Result then
+    NoteError(APath, L('op.noaccess'));
+end;
+
+procedure TFileOpEngine.SkipExistingDir(const ASrc: string);
+var
+  N: Integer;
+begin
+  N := CountFilesQuick(ASrc);
+  FLock.Enter;
+  try
+    if N > 0 then
+      Inc(FSnap.Skipped, N)
+    else
+      Inc(FSnap.Skipped);
+  finally
+    FLock.Leave;
+  end;
+  if N > 0 then
+    AddDoneCount(N)
+  else
+    TouchView;
+  NotifyItem(ASrc, oisSkipped);
+end;
+
 procedure EmitLive(AKind: TLiveOpKind; const ASrc, ADst: string;
   AOk, AIsDir: Boolean; ASize: Int64; AModified: TDateTime);
 var
@@ -947,11 +1305,12 @@ begin
   FLock.Enter;
   try
     Inc(FSnap.FilesDone, ACount);
-    if (FSnap.FilesTotal > 0) and (FSnap.FilesDone > FSnap.FilesTotal) then
-      FSnap.FilesDone := FSnap.FilesTotal;
+    if FSnap.FilesTotal < FSnap.FilesDone then
+      FSnap.FilesTotal := FSnap.FilesDone;
   finally
     FLock.Leave;
   end;
+  TouchView;
 end;
 
 procedure TFileOpEngine.HoldDelete(const APath: string; AFiles: Integer);
@@ -975,42 +1334,69 @@ begin
   N := CountFilesQuick(ASrc);
   if N <= 0 then
     N := 1;
+  { Тихая оболочка не шлёт байты. Итог нужен сразу, иначе окно стоит на 0 / 0. }
+  EnsureFiles(N);
+  FLock.Enter;
+  try
+    FShellBase := FSnap.FilesDone;
+  finally
+    FLock.Leave;
+  end;
+  FShellSpan := N;
   Code := 0;
   Err := '';
   SetLength(Fails, 0);
-  if TrySilentDiskDelete(ASrc, FPermanent, Code) or not DeleteTargetRemains(ASrc) then
-    Step := ddsGone
-  else if (GetFileOpMode <> fomExplorer) and IsSharingDeleteCode(Code) then
-  begin
-    if DeleteSharingTree(ASrc, FPermanent, Fails) then
+  try
+    if TrySilentDiskDelete(ASrc, FPermanent, Code,
+         procedure(ADone, ATotal: UInt64)
+         begin
+           NoteShellWork(ADone, ATotal);
+         end) or not DeleteTargetRemains(ASrc) then
       Step := ddsGone
-    else
+    else if (GetFileOpMode <> fomExplorer) and IsSharingDeleteCode(Code) then
     begin
-      { Скасування цього файла. Решта пакета йде далі. }
-      if Length(Fails) = 0 then
-        NoteError(ASrc, DiskDeleteFailText(Code, FPermanent))
+      if DeleteSharingTree(ASrc, FPermanent, Fails) then
+        Step := ddsGone
       else
-        for I := 0 to High(Fails) do
-          NoteError(Fails[I].Path, Fails[I].Error);
-      Exit;
+      begin
+        { Скасування цього файла. Решта пакета йде далі. }
+        if Length(Fails) = 0 then
+          NoteError(ASrc, DiskDeleteFailText(Code, FPermanent))
+        else
+          for I := 0 to High(Fails) do
+            NoteError(Fails[I].Path, Fails[I].Error);
+        Exit;
+      end;
+    end
+    else
+      Step := AfterSilentDiskDelete(ASrc, FPermanent, Code, Err);
+    case Step of
+      ddsGone:
+        begin
+          EmitLive(lokDelete, ASrc, '', True, False, -1, 0);
+          { NoteShellWork уже мог довести счётчик. Не прибавлять N второй раз. }
+          FLock.Enter;
+          try
+            if FSnap.FilesDone < FShellBase + N then
+              FSnap.FilesDone := FShellBase + N;
+            if FSnap.FilesTotal < FSnap.FilesDone then
+              FSnap.FilesTotal := FSnap.FilesDone;
+          finally
+            FLock.Leave;
+          end;
+          TouchView;
+        end;
+      ddsElevate:
+        HoldDelete(ASrc, N);
+      ddsFailed:
+        begin
+          if Err = '' then
+            Err := L('op.noaccess');
+          NoteError(ASrc, Err);
+        end;
     end;
-  end
-  else
-    Step := AfterSilentDiskDelete(ASrc, FPermanent, Code, Err);
-  case Step of
-    ddsGone:
-      begin
-        EmitLive(lokDelete, ASrc, '', True, False, -1, 0);
-        AddDoneCount(N);
-      end;
-    ddsElevate:
-      HoldDelete(ASrc, N);
-    ddsFailed:
-      begin
-        if Err = '' then
-          Err := L('op.noaccess');
-        NoteError(ASrc, Err);
-      end;
+  finally
+    FShellSpan := 0;
   end;
 end;
 
@@ -1160,6 +1546,8 @@ begin
   Result := ccOverwrite;
   if FForceChoice then
     Exit(FForcedChoice);
+  if TakeConflictRule(ASrcTime, ADstTime, Result) then
+    Exit;
   if FSkipAll then
     Exit(ccSkip);
   if FAutoRename then
@@ -1269,8 +1657,27 @@ begin
   DstFile := TFile.Exists(ADst) and not DstDir;
   if not DstFile and not DstDir then
     Exit;
+  { Саму папку не перейменовуємо. «Пропустити всі» її не чіпає.
+    Інші правила заходять усередину і діють уже на файли. }
   if SrcDir and DstDir then
+  begin
+    if FConflictRule = ocrSkipAll then
+      Exit(ccSkip);
     Exit(ccOverwrite);
+  end;
+  if DstDir and (FConflictRule <> ocrAsk) then
+    Exit(ccSkip);
+  if SrcDir and DstFile and (FConflictRule <> ocrAsk) then
+  begin
+    case FConflictRule of
+      ocrRenameNew:
+        Exit(ccAutoRename);
+      ocrRenameExisting:
+        Exit(ccRenameExisting);
+    else
+      Exit(ccSkip);
+    end;
+  end;
   if (SrcFile and DstDir) or (SrcDir and DstFile) then
   begin
     FConflict.TypeClash := True;
@@ -1458,7 +1865,7 @@ var
   InS, OutS: TStream;
   Buf: TBytes;
   N: Integer;
-  Total, Done: Int64;
+  Total, Done, Sz: Int64;
   Choice: TConflictChoice;
   Dest: string;
   Err: Cardinal;
@@ -1493,6 +1900,13 @@ begin
         end;
       ccAutoRename:
         Dest := UniqueName(Dest);
+      ccRenameExisting:
+        if not MoveExistingAside(Dest) then
+        begin
+          IncSkipped;
+          NotifyItem(ASrc, oisSkipped);
+          Exit(False);
+        end;
       ccDefer:
         begin
           NotifyItem(ASrc, oisConflictPending);
@@ -1575,6 +1989,15 @@ begin
           else
           begin
             OutS := THandleStream.Create(HOut);
+            if Total <= 0 then
+            begin
+              Sz := 0;
+              if GetFileSizeEx(HIn, Sz) and (Sz > 0) then
+              begin
+                Total := Sz;
+                Publish(ASrc, 0, Total);
+              end;
+            end;
             SetLength(Buf, CHUNK);
             repeat
               CheckWait;
@@ -1701,7 +2124,15 @@ var
 begin
   CheckWait;
   Dest := ADst;
-  if TFile.Exists(Dest) and not TDirectory.Exists(Dest) then
+  if TDirectory.Exists(Dest) then
+  begin
+    if DecideConflict(ASrc, Dest) = ccSkip then
+    begin
+      SkipExistingDir(ASrc);
+      Exit;
+    end;
+  end
+  else if TFile.Exists(Dest) then
   begin
     Choice := DecideConflict(ASrc, Dest);
     case Choice of
@@ -1713,6 +2144,13 @@ begin
         end;
       ccAutoRename:
         Dest := UniqueName(Dest);
+      ccRenameExisting:
+        if not MoveExistingAside(Dest) then
+        begin
+          IncSkipped;
+          NotifyItem(ASrc, oisSkipped);
+          Exit;
+        end;
       ccDefer:
         begin
           NotifyItem(ASrc, oisConflictPending);
@@ -1812,6 +2250,19 @@ begin
           finally
             FLock.Leave;
           end;
+        end;
+      ccRenameExisting:
+        if not MoveExistingAside(ZipPath) then
+        begin
+          FLock.Enter;
+          try
+            Inc(FSnap.Skipped);
+            FSnap.FilesDone := FSnap.FilesTotal;
+          finally
+            FLock.Leave;
+          end;
+          TouchView;
+          Exit;
         end;
     else
       ReplaceDest := True;
@@ -1918,12 +2369,8 @@ begin
       N := CountFilesQuick(ASrc);
       if N <= 0 then
         N := 1;
-      FLock.Enter;
-      try
-        Inc(FSnap.FilesDone, N);
-      finally
-        FLock.Leave;
-      end;
+      EnsureFiles(N);
+      AddDoneCount(N);
       if SrcRemoved then
         PublishArchiveDisk(lokMove)
       else
@@ -1995,6 +2442,8 @@ begin
         begin
           ForceDirectories(ADestDir);
           N := CountFilesQuick(ASrc);
+          if N <= 0 then
+            N := 1;
           Sz := 0;
           if TFile.Exists(ASrc) then
           try
@@ -2002,6 +2451,8 @@ begin
           except
           end;
           WasDir := TDirectory.Exists(ASrc);
+          EnsureFiles(N);
+          Publish(ASrc, 0, Sz);
           {$IFDEF MSWINDOWS}
           repeat
             Moved := RenameFile(ASrc, Dst);
@@ -2023,14 +2474,7 @@ begin
           if Moved then
           begin
             EmitLive(lokMove, ASrc, Dst, True, WasDir, Sz, 0);
-            if N <= 0 then
-              N := 1;
-            FLock.Enter;
-            try
-              Inc(FSnap.FilesDone, N);
-            finally
-              FLock.Leave;
-            end;
+            AddDoneCount(N);
             if Sz > 0 then
               AddBytes(Sz);
           end;
@@ -2058,6 +2502,7 @@ begin
           N := CountFilesQuick(ASrc);
           if N <= 0 then
             N := 1;
+          EnsureFiles(N);
           if DeleteOwnedPath(ASrc, FPermanent) then
           begin
             EmitLive(lokDelete, ASrc, '', True, False, -1, 0);
@@ -2471,8 +2916,8 @@ end;
 procedure TFileOpEngine.Run;
 var
   I, Files: Integer;
-  Bytes: Int64;
-  Src, DestDir: string;
+  Bytes, FileAt: Int64;
+  Src, DestDir, LastName: string;
   Ok: Boolean;
   Err: string;
 begin
@@ -2481,6 +2926,8 @@ begin
   FArchiveBatched := False;
   Ok := True;
   Err := '';
+  FileAt := 0;
+  LastName := '';
   FElevateCancelled := False;
   if FElevate <> nil then
     FElevate.Clear;
@@ -2489,21 +2936,43 @@ begin
   SetArchiveHooks(
     procedure(const AName: string; ADelta, AFileSize: Int64)
     begin
+      { Колбэк даёт дельту куска, не позицию. Publish(0, размер) на каждом
+        куске заставляет NoteFloor прибавлять весь файл заново. }
+      if (AName <> '') and not SameText(AName, LastName) then
+      begin
+        LastName := AName;
+        FileAt := 0;
+      end;
+      if ADelta > 0 then
+      begin
+        FileAt := FileAt + ADelta;
+        if (AFileSize > 0) and (FileAt > AFileSize) then
+          FileAt := AFileSize;
+        AddBytes(ADelta);
+      end;
       if AName <> '' then
-        Publish(AName, 0, AFileSize);
-      AddBytes(ADelta);
+        Publish(AName, FileAt, AFileSize);
     end,
     function(const ASrc, ADst: string; ASrcSize, ADstSize: Int64;
-      ASrcTime, ADstTime: TDateTime): TArcConflict
+      ASrcTime, ADstTime: TDateTime; ADestIsDir: Boolean): TArcConflict
     var
       C: TConflictChoice;
     begin
+      if ADestIsDir and not FForceChoice then
+      begin
+        if FConflictRule in [ocrRenameNew, ocrRenameExisting] then
+          Exit(acEnter);
+        if FConflictRule = ocrSkipAll then
+          Exit(acSkip);
+      end;
       C := DecideConflictKnown(ASrc, ADst, ASrcSize, ADstSize, ASrcTime, ADstTime);
       case C of
         ccSkip, ccDefer:
           Result := acSkip;
         ccAutoRename:
           Result := acRename;
+        ccRenameExisting:
+          Result := acRenameExisting;
         ccCancel:
           Result := acCancel;
       else
