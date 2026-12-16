@@ -25,6 +25,8 @@ procedure SetLanguageChanged(AProc: TLangNotify);
 function CurrentLanguage: string;
 { True, когда словарь прочитан из lang\*.ini. Код языка без файла не считается. }
 function LanguageLoaded: Boolean;
+{ Папка lang рядом с exe и хотя бы один *.ini. Пустую папку словарь не считает. }
+function LangFilesPresent: Boolean;
 function LanguageFile(const ACode: string): string;
 function AvailableLanguages: TArray<TLangChoice>;
 { system или код файла из двух-восьми латинских букв. Чужое значение становится system. }
@@ -245,6 +247,21 @@ end;
 function LanguageLoaded: Boolean;
 begin
   Result := (FDict <> nil) and (FDict.Count > 0);
+end;
+
+function LangFilesPresent: Boolean;
+var
+  Files: TArray<string>;
+begin
+  Result := False;
+  if not TDirectory.Exists(LangDir) then
+    Exit;
+  try
+    Files := TDirectory.GetFiles(LangDir, '*.ini', TSearchOption.soTopDirectoryOnly);
+  except
+    Exit;
+  end;
+  Result := Length(Files) > 0;
 end;
 
 function L(const AKey: string): string;

@@ -10,7 +10,12 @@ unit uFolderSize;
   Обходов одновременно не больше четырёх. Повтор того же ключа второй обход не ставит.
   Готовое число остаётся на экране, пока идёт повтор: ячейка не возвращается к «…».
   UNC и сетевой диск сами не считаются: автопоказ для IsRemotePath job не ставит.
-  Ручной запрос одной папки (Alt+Enter) сеть не запрещает и показ размеров не требует.
+  Ручной запрос (Alt+Enter) сеть не запрещает и показ размеров не требует.
+  Показ выключен — в очередь встают все папки панели, не только строка под курсором.
+  Автоочередь — только то, что панель заказала: видимые и два ряда снизу, затем
+  в простое соседи низким приоритетом. Новый заказ видимых снимает непрогретый
+  прогрёв. Уже начатый обход из-за ухода строки с экрана не рвётся.
+  Потоки обхода и слежения ниже приоритета UI: расчёт не занимает окно настроек.
 }
 
 interface
@@ -52,6 +57,12 @@ type
       Restart: Boolean;
       { Ручной запрос одной папки. Автоочередь этот флаг не ставит. }
       Manual: Boolean;
+      { Низкий приоритет: соседние папки в простое. Видимые его не носят. }
+      Warm: Boolean;
+      { Стоит в FQueue. Снятый в работу обход отмена прогрёва не трогает. }
+      Queued: Boolean;
+      { Обход самой папки, в которой стоит панель. Для строки статуса, один на каталог. }
+      Here: Boolean;
       Stamp: TDateTime;
       Owners: TList<TObject>;
       constructor Create;
@@ -96,7 +107,16 @@ type
     FSortSnap: TDictionary<string, Int64>;
     { Ключ текущего ручного запроса. Одновременно один такой сетевой обход. }
     FManualKey: string;
+    { В очереди есть непрогретый прогрёв. Начатый обход сюда не входит. }
+    FHasWarm: Boolean;
     procedure Pump;
+    { Вызывается только под FLock. Сначала видимые, потом прогрёв. }
+    function DequeuePreferred: TSizeJob;
+    { Вызывается только под FLock. AWarmOnly снимает прогрёв.
+      Иначе снимает неначатые видимые заказы этой панели вне AKeep.
+      Прогрёв при этом остаётся: его снимает только CancelWarm. }
+    procedure TrimQueued(AOwner: TObject; AKeep: TDictionary<string, Boolean>;
+      AWarmOnly: Boolean);
     procedure StartJob(AJob: TSizeJob);
     procedure FinishJob(AJob: TSizeJob; ABytes: Int64; AStatus: TFolderSizeStatus);
     function Measure(AJob: TSizeJob; out ABytes: Int64): TFolderSizeStatus;
@@ -104,7 +124,8 @@ type
       out ARec: TSizeRec; out AStatus: TFolderSizeStatus): Boolean;
     { Вызывается только под FLock. Ставит повтор, не снимая уже посчитанное число. }
     function MarkDirty(const APath: string; ADescendants, AEnqueueSelf: Boolean): Boolean;
-    procedure EnsureJob(AOwner: TObject; const APath, AKey: string; ARemote: Boolean);
+    procedure EnsureJob(AOwner: TObject; const APath, AKey: string;
+      ARemote: Boolean; AWarm: Boolean = False);
     procedure CancelOtherManual(const AKeepKey: string);
     procedure ReleaseExceptUnder(AOwner: TObject; const ARoot: string);
     procedure WakeAll;
@@ -119,11 +140,29 @@ type
       Другой незаконченный ручной сетевой обход отменяется. }
     function RequestOne(AOwner: TObject; const APath: string;
       AModified: TDateTime): TFolderSizeStatus;
+    { Пачка ручных обходов, когда показ размеров выключен. Соседей из пачки не рвёт.
+      APrimary остаётся единственным ручным ключом, который смена каталога не отменяет. }
+    procedure RequestManualSet(AOwner: TObject; const APaths: TArray<string>;
+      const AModified: TArray<TDateTime>; const APrimary: string);
     { Без постановки job. Для строки ручного запроса и строки статуса. }
     procedure Peek(const APath: string; AJobIsPending: Boolean;
       out AStatus: TFolderSizeStatus; out ABytes: Int64; out AHasSum: Boolean);
+    { Видимый набор. Неначатые заказы этой панели вне списка снимаются.
+      Уже идущий обход не рвётся. Новые видимые идут раньше прогрёва. }
     procedure RequestFolders(AOwner: TObject; const APaths: TArray<string>;
       const AModified: TArray<TDateTime>);
+    { Соседи видимых, низкий приоритет. Уже стоящий видимый заказ не понижается. }
+    procedure WarmFolders(AOwner: TObject; const APaths: TArray<string>;
+      const AModified: TArray<TDateTime>);
+    { Снять с очереди непрогретый прогрёв этой панели. Начатый обход не трогает. }
+    procedure CancelWarm(AOwner: TObject);
+    { Видимые уже не ждут и ни один обход не идёт. }
+    function IdleForWarm: Boolean;
+    { Нет свежего размера и нет заказа. Для отбора соседей в простое. }
+    function NeedsWalk(const APath: string; AModified: TDateTime): Boolean;
+    { Одна папка, в которой открыта панель. Тот же обход, что и размер этой
+      папки из родителя. Идёт раньше видимых строк. Ручной запрос не трогает. }
+    procedure RequestHere(AOwner: TObject; const APath: string);
     procedure Query(const APath: string; AModified: TDateTime;
       out ABytes: Int64; out AStatus: TFolderSizeStatus);
     function ReadyBytes(const APath: string; AModified: TDateTime;
@@ -222,8 +261,10 @@ end;
 
 function WatchableRoot(const APath: string): Boolean;
 begin
+  { CreateFile по неизвестной или мёртвой шаре не возвращается. На UI
+    UiSkipNetworkTouch как раз это и отсекает. }
   Result := (NormFolderKey(APath) <> '') and not IsDriveRoot(APath) and
-    not IsRemotePath(APath);
+    not IsRemotePath(APath) and not UiSkipNetworkTouch(APath);
 end;
 
 procedure QueryFolderSize(const APath: string; AModified: TDateTime;
@@ -674,7 +715,7 @@ begin
 end;
 
 procedure TFolderSizeCache.EnsureJob(AOwner: TObject; const APath, AKey: string;
-  ARemote: Boolean);
+  ARemote, AWarm: Boolean);
 var
   Job: TSizeJob;
   Pair: TPair<TObject, string>;
@@ -687,6 +728,9 @@ begin
   if FJobs.TryGetValue(AKey, Job) then
   begin
     Job.AddOwner(AOwner);
+    { Прогрёв не понижает уже стоящий видимый или ручной заказ. }
+    if not AWarm then
+      Job.Warm := False;
     if Job.IsCancelled and (Job.Owners.Count > 0) then
       Job.Restart := True;
     Exit;
@@ -695,6 +739,8 @@ begin
   Job.Path := ExcludeTrailingPathDelimiter(APath);
   Job.Key := AKey;
   Job.Remote := ARemote;
+  Job.Warm := AWarm;
+  Job.Queued := True;
   FEpoch.TryGetValue(AKey, Job.Epoch);
   Job.AddOwner(AOwner);
   for Pair in FOwnerRoot do
@@ -702,6 +748,8 @@ begin
       Job.AddOwner(Pair.Key);
   FJobs.Add(AKey, Job);
   FQueue.Enqueue(Job);
+  if AWarm then
+    FHasWarm := True;
 end;
 
 function TFolderSizeCache.CellText(AOwner: TObject; const APath: string;
@@ -813,6 +861,8 @@ begin
         Job.Key := Key;
         Job.Remote := Remote;
         Job.Manual := True;
+        Job.Warm := False;
+        Job.Queued := True;
         FEpoch.TryGetValue(Key, Job.Epoch);
         Job.AddOwner(AOwner);
         FJobs.Add(Key, Job);
@@ -822,6 +872,98 @@ begin
     end;
   finally
     FLock.Leave;
+  end;
+  if NeedPump then
+    Pump;
+end;
+
+procedure TFolderSizeCache.RequestManualSet(AOwner: TObject;
+  const APaths: TArray<string>; const AModified: TArray<TDateTime>;
+  const APrimary: string);
+var
+  I: Integer;
+  Key, Path: string;
+  Rec: TSizeRec;
+  Job: TSizeJob;
+  ModStamp: TDateTime;
+  Remote, NeedPump: Boolean;
+  Keep: TDictionary<string, Boolean>;
+  Keys: TList<string>;
+begin
+  if FShuttingDown or not GFolderSizesArmed or (AOwner = nil) then
+    Exit;
+  NeedPump := False;
+  Keep := TDictionary<string, Boolean>.Create;
+  Keys := TList<string>.Create;
+  try
+    FLock.Enter;
+    try
+      if FShuttingDown then
+        Exit;
+      for I := 0 to High(APaths) do
+      begin
+        Path := ExcludeTrailingPathDelimiter(Trim(APaths[I]));
+        Key := NormFolderKey(Path);
+        if Key = '' then
+          Continue;
+        Keep.AddOrSetValue(Key, True);
+        Remote := IsRemotePath(Path);
+        ModStamp := 0;
+        if I <= High(AModified) then
+          ModStamp := AModified[I];
+        if FJobs.TryGetValue(Key, Job) then
+        begin
+          Job.AddOwner(AOwner);
+          if Job.IsCancelled and (Job.Owners.Count > 0) then
+            Job.Restart := True;
+          if Remote or not GFolderSizesShown then
+            Job.Manual := True;
+          NeedPump := True;
+        end
+        else if FItems.TryGetValue(Key, Rec) and Rec.Recursive and
+                (Rec.Status = fssReady) and not Rec.Dirty and
+                StampFresh(Rec.Stamp, ModStamp) then
+          Continue
+        else
+        begin
+          Job := TSizeJob.Create;
+          Job.Path := Path;
+          Job.Key := Key;
+          Job.Remote := Remote;
+          Job.Manual := True;
+          Job.Warm := False;
+          Job.Queued := True;
+          FEpoch.TryGetValue(Key, Job.Epoch);
+          Job.AddOwner(AOwner);
+          FJobs.Add(Key, Job);
+          FQueue.Enqueue(Job);
+          NeedPump := True;
+        end;
+      end;
+      for Key in FJobs.Keys do
+        Keys.Add(Key);
+      for Key in Keys do
+      begin
+        if Keep.ContainsKey(Key) or not FJobs.TryGetValue(Key, Job) then
+          Continue;
+        { Чужая панель свой ручной набор не теряет. }
+        if not Job.Manual or not Job.HasOwner(AOwner) then
+          Continue;
+        if not (Job.Remote or not GFolderSizesShown) then
+          Continue;
+        Job.RemoveOwner(AOwner);
+        if Job.Owners.Count > 0 then
+          Continue;
+        Job.MarkCancel;
+        Job.Restart := False;
+      end;
+      FManualKey := NormFolderKey(APrimary);
+    finally
+      FLock.Leave;
+    end;
+  finally
+    Keep.Free;
+    Keys.Free;
   end;
   if NeedPump then
     Pump;
@@ -868,7 +1010,236 @@ begin
   end;
 end;
 
+procedure TFolderSizeCache.TrimQueued(AOwner: TObject;
+  AKeep: TDictionary<string, Boolean>; AWarmOnly: Boolean);
+var
+  HereQ, FocusQ, WarmQ, Kill: TList<TSizeJob>;
+  Job: TSizeJob;
+  Remove: Boolean;
+
+  procedure KeepJob(AJob: TSizeJob);
+  begin
+    if AJob.Here then
+      HereQ.Add(AJob)
+    else if AJob.Warm then
+      WarmQ.Add(AJob)
+    else
+      FocusQ.Add(AJob);
+  end;
+
+begin
+  HereQ := TList<TSizeJob>.Create;
+  FocusQ := TList<TSizeJob>.Create;
+  WarmQ := TList<TSizeJob>.Create;
+  Kill := TList<TSizeJob>.Create;
+  try
+    while FQueue.Count > 0 do
+    begin
+      Job := FQueue.Dequeue;
+      Job.Queued := False;
+      Remove := False;
+      if not Job.Manual and not Job.Here and Job.HasOwner(AOwner) then
+      begin
+        if AWarmOnly then
+          Remove := Job.Warm
+        else if not Job.Warm and
+                ((AKeep = nil) or not AKeep.ContainsKey(Job.Key)) then
+          Remove := True;
+      end;
+      if Remove then
+      begin
+        Job.RemoveOwner(AOwner);
+        if Job.Owners.Count = 0 then
+          Kill.Add(Job)
+        else
+          KeepJob(Job);
+      end
+      else
+        KeepJob(Job);
+    end;
+    for Job in HereQ do
+    begin
+      Job.Queued := True;
+      FQueue.Enqueue(Job);
+    end;
+    for Job in FocusQ do
+    begin
+      Job.Queued := True;
+      FQueue.Enqueue(Job);
+    end;
+    for Job in WarmQ do
+    begin
+      Job.Queued := True;
+      FQueue.Enqueue(Job);
+    end;
+    FHasWarm := WarmQ.Count > 0;
+    for Job in Kill do
+    begin
+      FJobs.Remove(Job.Key);
+      Job.Free;
+    end;
+  finally
+    HereQ.Free;
+    FocusQ.Free;
+    WarmQ.Free;
+    Kill.Free;
+  end;
+end;
+
+function TFolderSizeCache.DequeuePreferred: TSizeJob;
+var
+  HereQ, FocusQ, WarmQ: TList<TSizeJob>;
+  Job: TSizeJob;
+begin
+  Result := nil;
+  HereQ := TList<TSizeJob>.Create;
+  FocusQ := TList<TSizeJob>.Create;
+  WarmQ := TList<TSizeJob>.Create;
+  try
+    while FQueue.Count > 0 do
+    begin
+      Job := FQueue.Dequeue;
+      Job.Queued := False;
+      if Job.Here then
+        HereQ.Add(Job)
+      else if Job.Warm then
+        WarmQ.Add(Job)
+      else
+        FocusQ.Add(Job);
+    end;
+    if HereQ.Count > 0 then
+    begin
+      Result := HereQ[0];
+      HereQ.Delete(0);
+    end
+    else if FocusQ.Count > 0 then
+    begin
+      Result := FocusQ[0];
+      FocusQ.Delete(0);
+    end
+    else if WarmQ.Count > 0 then
+    begin
+      Result := WarmQ[0];
+      WarmQ.Delete(0);
+    end;
+    for Job in HereQ do
+    begin
+      Job.Queued := True;
+      FQueue.Enqueue(Job);
+    end;
+    for Job in FocusQ do
+    begin
+      Job.Queued := True;
+      FQueue.Enqueue(Job);
+    end;
+    for Job in WarmQ do
+    begin
+      Job.Queued := True;
+      FQueue.Enqueue(Job);
+    end;
+    FHasWarm := WarmQ.Count > 0;
+  finally
+    HereQ.Free;
+    FocusQ.Free;
+    WarmQ.Free;
+  end;
+end;
+
+procedure TFolderSizeCache.RequestHere(AOwner: TObject; const APath: string);
+var
+  Path, Key: string;
+  Rec: TSizeRec;
+  Job: TSizeJob;
+  Need: Boolean;
+begin
+  if (AOwner = nil) or not GFolderSizesArmed or not GFolderSizesShown or
+     FShuttingDown then
+    Exit;
+  Path := ExcludeTrailingPathDelimiter(Trim(APath));
+  Key := NormFolderKey(Path);
+  if (Key = '') or IsRemotePath(Path) then
+    Exit;
+  Need := False;
+  FLock.Enter;
+  try
+    if FShuttingDown then
+      Exit;
+    for Job in FJobs.Values do
+      if Job.Here and Job.HasOwner(AOwner) and (Job.Key <> Key) then
+        Job.Here := False;
+    if FItems.TryGetValue(Key, Rec) and Rec.Recursive and (Rec.Status = fssReady) and
+       not Rec.Dirty and StampFresh(Rec.Stamp, 0) then
+    begin
+      if FJobs.TryGetValue(Key, Job) then
+      begin
+        Job.AddOwner(AOwner);
+        Job.Warm := False;
+        Job.Here := True;
+      end;
+      Exit;
+    end;
+    EnsureJob(AOwner, Path, Key, False, False);
+    if FJobs.TryGetValue(Key, Job) then
+    begin
+      Job.Here := True;
+      Job.Warm := False;
+      Need := Job.Queued;
+    end;
+  finally
+    FLock.Leave;
+  end;
+  if Need then
+    Pump;
+end;
+
 procedure TFolderSizeCache.RequestFolders(AOwner: TObject; const APaths: TArray<string>;
+  const AModified: TArray<TDateTime>);
+var
+  I: Integer;
+  Key, Path: string;
+  Rec: TSizeRec;
+  Job: TSizeJob;
+  ModStamp: TDateTime;
+  Keep: TDictionary<string, Boolean>;
+begin
+  if (AOwner = nil) or not GFolderSizesArmed or not GFolderSizesShown or
+     FShuttingDown then
+    Exit;
+  FLock.Enter;
+  try
+    if FShuttingDown then
+      Exit;
+    Keep := TDictionary<string, Boolean>.Create;
+    try
+      for I := 0 to High(APaths) do
+      begin
+        Path := ExcludeTrailingPathDelimiter(Trim(APaths[I]));
+        Key := NormFolderKey(Path);
+        if (Key = '') or IsRemotePath(Path) then
+          Continue;
+        Keep.AddOrSetValue(Key, True);
+        ModStamp := 0;
+        if I <= High(AModified) then
+          ModStamp := AModified[I];
+        if FJobs.TryGetValue(Key, Job) then
+          Job.Warm := False;
+        if FItems.TryGetValue(Key, Rec) and Rec.Recursive and (Rec.Status = fssReady) and
+           not Rec.Dirty and StampFresh(Rec.Stamp, ModStamp) then
+          Continue;
+        EnsureJob(AOwner, Path, Key, False, False);
+      end;
+      { Пустой список тоже снимает неначатые заказы вне кадра. }
+      TrimQueued(AOwner, Keep, False);
+    finally
+      Keep.Free;
+    end;
+  finally
+    FLock.Leave;
+  end;
+  Pump;
+end;
+
+procedure TFolderSizeCache.WarmFolders(AOwner: TObject; const APaths: TArray<string>;
   const AModified: TArray<TDateTime>);
 var
   I: Integer;
@@ -897,14 +1268,64 @@ begin
       if FItems.TryGetValue(Key, Rec) and Rec.Recursive and (Rec.Status = fssReady) and
          not Rec.Dirty and StampFresh(Rec.Stamp, ModStamp) then
         Continue;
-      EnsureJob(AOwner, Path, Key, False);
-      Need := True;
+      if not FJobs.ContainsKey(Key) then
+        Need := True;
+      EnsureJob(AOwner, Path, Key, False, True);
     end;
   finally
     FLock.Leave;
   end;
   if Need then
     Pump;
+end;
+
+procedure TFolderSizeCache.CancelWarm(AOwner: TObject);
+begin
+  if (AOwner = nil) or FShuttingDown or not FHasWarm then
+    Exit;
+  FLock.Enter;
+  try
+    if FShuttingDown or not FHasWarm then
+      Exit;
+    TrimQueued(AOwner, nil, True);
+  finally
+    FLock.Leave;
+  end;
+  Pump;
+end;
+
+function TFolderSizeCache.IdleForWarm: Boolean;
+begin
+  if FShuttingDown or not GFolderSizesArmed or not GFolderSizesShown then
+    Exit(False);
+  FLock.Enter;
+  try
+    Result := (FBusy = 0) and (FQueue.Count = 0);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TFolderSizeCache.NeedsWalk(const APath: string; AModified: TDateTime): Boolean;
+var
+  Key: string;
+  Rec: TSizeRec;
+begin
+  Result := False;
+  Key := NormFolderKey(APath);
+  if FShuttingDown or not GFolderSizesShown or (Key = '') or IsRemotePath(APath) then
+    Exit;
+  FLock.Enter;
+  try
+    if FJobs.ContainsKey(Key) then
+      Exit;
+    if FItems.TryGetValue(Key, Rec) and Rec.Recursive and (Rec.Status = fssReady) and
+       not Rec.Dirty and StampFresh(Rec.Stamp, AModified) then
+      Exit;
+    Result := True;
+  finally
+    FLock.Leave;
+  end;
 end;
 
 procedure TFolderSizeCache.Pump;
@@ -921,7 +1342,7 @@ begin
     try
       if FShuttingDown or (FQueue.Count = 0) or (FBusy >= MaxWorkers) then
         Exit;
-      Job := FQueue.Dequeue;
+      Job := DequeuePreferred;
       if (Job <> nil) and Job.IsCancelled and not Job.Restart then
       begin
         FJobs.Remove(Job.Key);
@@ -944,8 +1365,10 @@ begin
 end;
 
 procedure TFolderSizeCache.StartJob(AJob: TSizeJob);
+var
+  Thr: TThread;
 begin
-  TThread.CreateAnonymousThread(
+  Thr := TThread.CreateAnonymousThread(
     procedure
     var
       Bytes: Int64;
@@ -972,7 +1395,10 @@ begin
       TInterlocked.Decrement(FBusy);
       if not FShuttingDown then
         Pump;
-    end).Start;
+    end);
+  { Ниже UI: четыре обхода не должны забирать кванты у окна настроек. }
+  Thr.Priority := tpLower;
+  Thr.Start;
 end;
 
 procedure TFolderSizeCache.FinishJob(AJob: TSizeJob; ABytes: Int64;
@@ -1030,8 +1456,11 @@ begin
       AJob.Restart := False;
       TInterlocked.Exchange(AJob.Cancel, 0);
       AJob.Stamp := 0;
+      AJob.Queued := True;
       FEpoch.TryGetValue(AJob.Key, AJob.Epoch);
       FQueue.Enqueue(AJob);
+      if AJob.Warm then
+        FHasWarm := True;
       Keep := True;
     end
     else
@@ -1380,7 +1809,10 @@ begin
     FLock.Leave;
   end;
   if StartThr <> nil then
+  begin
+    StartThr.Priority := tpLower;
     StartThr.Start;
+  end;
   if StopThr <> nil then
     StopThr.ShutdownAndFree;
 end;

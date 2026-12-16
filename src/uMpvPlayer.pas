@@ -39,6 +39,10 @@ type
     FLastBounds: TRect;
     FOnVideoHit: TMpvVideoHit;
     FOnVideoKey: TMpvVideoKey;
+    FHoleOn: Boolean;
+    FHoleWnd: TRect;
+    FHoleScreen: TRect;
+    procedure ApplyStoredVolume;
     function EnsureCom: Boolean;
     function AsPlayer(out P: IUnknown): Boolean;
     function Mci(const ACmd: string): Boolean;
@@ -73,11 +77,17 @@ type
     function VideoPixelSize(out W, H: Integer): Boolean;
     function HostWindow(out AWnd: HWND): Boolean;
     function GrabFrame(out AWidth, AHeight: Integer; out APixels: TBytes): Boolean;
+    procedure SetVolumeLevel(ALevel: Single);
+    function VolumeLevel: Single;
+    procedure SetScreenHole(const AScreen: TRect; AOn: Boolean);
     procedure NotifyVideoHit(ADouble: Boolean);
     procedure NotifyVideoKey(AKey: Word);
     property OnVideoHit: TMpvVideoHit read FOnVideoHit write FOnVideoHit;
     property OnVideoKey: TMpvVideoKey read FOnVideoKey write FOnVideoKey;
   end;
+
+procedure RememberMediaVolume(ALevel: Single);
+function RememberedMediaVolume: Single;
 {$ENDIF}
 
 implementation
@@ -174,6 +184,7 @@ type
 
 var
   GLock: TCriticalSection;
+  GMediaVol: Single = 1;
   GClassAtom: ATOM = 0;
   GMfPlay: HMODULE = 0;
   GMfPlat: HMODULE = 0;
@@ -212,6 +223,20 @@ begin
   finally
     GLock.Leave;
   end;
+end;
+
+procedure RememberMediaVolume(ALevel: Single);
+begin
+  if ALevel < 0 then
+    ALevel := 0
+  else if ALevel > 1 then
+    ALevel := 1;
+  GMediaVol := ALevel;
+end;
+
+function RememberedMediaVolume: Single;
+begin
+  Result := GMediaVol;
 end;
 
 function MpvAvailable: Boolean;
@@ -493,10 +518,13 @@ begin
     try
       if Succeeded(MP.SetAspectRatioMode(MFVideoARMode_PreservePicture)) then
         FArSet := True;
+      MP.SetVolume(GMediaVol);
+      MP.SetMute(False);
       MP.UpdateVideo;
     except
     end;
   end;
+  ApplyStoredVolume;
   MediaLog('MFPlay ok ' + ExtractFileName(APath));
   Result := True;
 end;
@@ -546,6 +574,7 @@ begin
     Exit;
   FMci := True;
   Mci('set vibeaudio time format milliseconds wait');
+  ApplyStoredVolume;
   Result := Mci('play vibeaudio');
   if not Result then
     ShutdownMci;
@@ -653,8 +682,112 @@ begin
     Exit(True);
 end;
 
+procedure TMpvSession.ApplyStoredVolume;
+var
+  P: IUnknown;
+  MP: IMFPMediaPlayer;
+  N: Integer;
+begin
+  if FMci then
+  begin
+    N := Round(GMediaVol * 1000);
+    if not Mci(Format('setaudio vibeaudio volume to %d', [N])) then
+      Mci(Format('set vibeaudio audio volume to %d', [N]));
+    Exit;
+  end;
+  if not AsPlayer(P) then
+    Exit;
+  MP := PlayerOf(P);
+  if MP = nil then
+    Exit;
+  try
+    MP.SetVolume(GMediaVol);
+    MP.SetMute(False);
+  except
+  end;
+end;
+
+procedure TMpvSession.SetVolumeLevel(ALevel: Single);
+begin
+  RememberMediaVolume(ALevel);
+  ApplyStoredVolume;
+end;
+
+function TMpvSession.VolumeLevel: Single;
+var
+  P: IUnknown;
+  MP: IMFPMediaPlayer;
+  V: Single;
+begin
+  Result := GMediaVol;
+  if FMci or not AsPlayer(P) then
+    Exit;
+  MP := PlayerOf(P);
+  if MP = nil then
+    Exit;
+  V := GMediaVol;
+  try
+    if Succeeded(MP.GetVolume(@V)) then
+    begin
+      if V < 0 then
+        V := 0
+      else if V > 1 then
+        V := 1;
+      GMediaVol := V;
+      Result := V;
+    end;
+  except
+  end;
+end;
+
+procedure TMpvSession.SetScreenHole(const AScreen: TRect; AOn: Boolean);
+var
+  WR, Hole, Local: TRect;
+  Full, Cut, Rgn: HRGN;
+begin
+  if FFullscreen or (FWnd = 0) or not IsWindow(FWnd) then
+    Exit;
+  if AOn and FHoleOn and (FHoleScreen.Left = AScreen.Left) and
+     (FHoleScreen.Top = AScreen.Top) and (FHoleScreen.Right = AScreen.Right) and
+     (FHoleScreen.Bottom = AScreen.Bottom) and GetWindowRect(FWnd, WR) and
+     (WR.Left = FHoleWnd.Left) and (WR.Top = FHoleWnd.Top) and
+     (WR.Right = FHoleWnd.Right) and (WR.Bottom = FHoleWnd.Bottom) then
+    Exit;
+  if not AOn then
+  begin
+    if FHoleOn then
+      SetWindowRgn(FWnd, 0, True);
+    FHoleOn := False;
+    Exit;
+  end;
+  if not GetWindowRect(FWnd, WR) then
+    Exit;
+  FHoleWnd := WR;
+  FHoleScreen := AScreen;
+  if not Winapi.Windows.IntersectRect(Hole, WR, AScreen) then
+  begin
+    if FHoleOn then
+      SetWindowRgn(FWnd, 0, True);
+    FHoleOn := False;
+    Exit;
+  end;
+  Local := Rect(Hole.Left - WR.Left, Hole.Top - WR.Top,
+    Hole.Right - WR.Left, Hole.Bottom - WR.Top);
+  Full := CreateRectRgn(0, 0, WR.Right - WR.Left, WR.Bottom - WR.Top);
+  Cut := CreateRectRgn(Local.Left, Local.Top, Local.Right, Local.Bottom);
+  Rgn := CreateRectRgn(0, 0, 0, 0);
+  CombineRgn(Rgn, Full, Cut, RGN_DIFF);
+  DeleteObject(Full);
+  DeleteObject(Cut);
+  if SetWindowRgn(FWnd, Rgn, True) = 0 then
+    DeleteObject(Rgn)
+  else
+    FHoleOn := True;
+end;
+
 procedure TMpvSession.Stop;
 begin
+  SetScreenHole(Rect(0, 0, 0, 0), False);
   if FFullscreen then
     SetFullscreen(False);
   FWantVisible := False;

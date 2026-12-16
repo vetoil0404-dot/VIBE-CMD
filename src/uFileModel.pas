@@ -160,8 +160,18 @@ function DrivePlaceName(const AInfo: TDriveInfo): string;
 function DrivePlaceTitle(const AInfo: TDriveInfo): string;
 function DrivePlaceHint(const AInfo: TDriveInfo): string;
 function MappedDriveUnc(const ARoot: string): string;
-{ Локальная таблица MPR, без опроса шары. False — диск с красным крестом. }
+{ Локальная таблица MPR, без опроса шары. False — диск с красным крестом.
+  С UI не вызывает WNet: ответ берётся из кэша или ставится в фон. }
 function NetworkDriveConnected(const ARoot: string): Boolean;
+{ После пропажи сети или смены букв. Опрос MPR с UI не делается. }
+procedure ForgetMappedDriveLinks;
+{ Растёт, когда фоновый список переносных устройств готов. }
+function PlacesGeneration: Integer;
+function DriveTypeCached(const ARoot: string; out AType: Cardinal): Boolean;
+{ Фоновый GetDriveType. С UI и из чужого потока его не ждут. }
+procedure EnsureDriveTypeAsync(const ARoot: string);
+{ Уже известный тип. Неизвестный том и сеть не открывают CreateFile. }
+function AdoptDriveKind(var AInfo: TDriveInfo): Boolean;
 function ProbeDirectoryOpen(const APath: string; ATimeoutMs: DWORD): Boolean; overload;
 function ProbeDirectoryOpen(const APath: string; ATimeoutMs: DWORD;
   out AWin32: DWORD): Boolean; overload;
@@ -211,6 +221,13 @@ type
       pDeviceManufacturer: PWideChar; var pcchDeviceManufacturer: DWORD): HRESULT; stdcall;
   end;
 
+type
+  TMapLink = record
+    Unc: string;
+    Connected: Boolean;
+    ProbeGen: Integer;
+  end;
+
 var
   GZipMapLock: TCriticalSection;
   GZipBusy: Integer;
@@ -220,6 +237,15 @@ var
   GDriveTypeLock: TCriticalSection;
   GDriveTypeCache: TDictionary<string, Cardinal>;
   GDriveTypePending: TDictionary<string, Boolean>;
+  GMapLinks: TDictionary<string, TMapLink>;
+  GMapBusy: TDictionary<string, Integer>;
+  GMapGen: Integer;
+  GNetFolder: string;
+  GNetFolderBusy: Boolean;
+  GPortable: TArray<TDriveInfo>;
+  GPortableHave: Boolean;
+  GPortableGen: Integer;
+  GPortableBusy: Boolean;
   GLiveReadLock: TCriticalSection;
   GLiveReads: TDictionary<string, TThread>;
 
@@ -1440,6 +1466,98 @@ begin
   Result := MatchText(AExt, ['.zip', '.zipx', '.cbz', '.jar', '.apk', '.ear', '.war']);
 end;
 
+function VolumeStatBlocks(const APath: string): Boolean;
+{$IFDEF MSWINDOWS}
+var
+  Root: string;
+  DT: Cardinal;
+{$ENDIF}
+begin
+  { Exists и GetFileAttributes по UNC и мёртвой шаре не возвращаются 30–40 с.
+    Неизвестный тип и «нет корня» тоже: буква могла быть сетевой. }
+  Result := IsUncPath(APath) or IsVibeNetworkPath(APath);
+  if Result then
+    Exit;
+{$IFDEF MSWINDOWS}
+  { DriveRootOf объявлен ниже. Для UNC сюда уже не попадаем. }
+  if (Length(APath) >= 2) and (APath[2] = ':') then
+    Root := UpCase(APath[1]) + ':\'
+  else
+    Root := '';
+  if Root = '' then
+    Exit(False);
+  if not DriveTypeCached(Root, DT) then
+  begin
+    EnsureDriveTypeAsync(Root);
+    Exit(True);
+  end;
+  Result := (DT = DRIVE_REMOTE) or (DT = DRIVE_NO_ROOT_DIR) or (DT = DRIVE_UNKNOWN);
+{$ELSE}
+  Result := False;
+{$ENDIF}
+end;
+
+function SplitArchiveByExt(const APath: string; out AArchive, AInner: string): Boolean;
+var
+  Rest, Part, Acc: string;
+  Slash: Integer;
+begin
+  { Без Exists: папка с именем *.zip на шаре откроется как архив. Это реже,
+    чем зависание окна на мёртвом пути. }
+  Result := False;
+  AArchive := '';
+  AInner := '';
+  Rest := ExcludeTrailingPathDelimiter(APath);
+  if Rest = '' then
+    Exit;
+  if IsArchiveFileName(Rest) then
+  begin
+    AArchive := Rest;
+    Exit(True);
+  end;
+  Acc := '';
+  if IsUncPath(Rest) then
+  begin
+    Acc := '\\';
+    Delete(Rest, 1, 2);
+  end
+  else if (Length(Rest) >= 2) and (Rest[2] = ':') then
+  begin
+    Acc := Copy(Rest, 1, 2);
+    Delete(Rest, 1, 2);
+    if (Rest <> '') and (Rest[1] = '\') then
+    begin
+      Acc := Acc + '\';
+      Delete(Rest, 1, 1);
+    end;
+  end;
+  while Rest <> '' do
+  begin
+    Slash := Pos('\', Rest);
+    if Slash > 0 then
+    begin
+      Part := Copy(Rest, 1, Slash - 1);
+      Delete(Rest, 1, Slash);
+    end
+    else
+    begin
+      Part := Rest;
+      Rest := '';
+    end;
+    if Part = '' then
+      Continue;
+    if (Acc <> '') and not EndsText('\', Acc) then
+      Acc := Acc + '\';
+    Acc := Acc + Part;
+    if IsArchiveFileName(Part) then
+    begin
+      AArchive := ExcludeTrailingPathDelimiter(Acc);
+      AInner := Rest;
+      Exit(True);
+    end;
+  end;
+end;
+
 function SplitArchivePath(const APath: string; out AArchive, AInner: string): Boolean;
 var
   Rest, Part, Acc: string;
@@ -1451,6 +1569,8 @@ begin
   Rest := ExcludeTrailingPathDelimiter(APath);
   if Rest = '' then
     Exit;
+  if VolumeStatBlocks(Rest) then
+    Exit(SplitArchiveByExt(Rest, AArchive, AInner));
   if TFile.Exists(Rest) and IsArchiveExt(ExtractFileExt(Rest)) then
   begin
     AArchive := Rest;
@@ -1750,14 +1870,10 @@ begin
     Exit(False);
   if DriveTypeCached(Root, DT) then
     Exit(DT = DRIVE_REMOTE);
-  if TThread.CurrentThread.ThreadID = MainThreadID then
-  begin
-    EnsureDriveTypeAsync(Root);
-    Exit(False);
-  end;
-  DT := GetDriveType(PChar(Root));
-  StoreDriveType(Root, DT);
-  Result := DT = DRIVE_REMOTE;
+  { И с рабочего потока тоже не звать: мёртвая шара не отдаёт GetDriveType,
+    а редиректор потом держит и UI. }
+  EnsureDriveTypeAsync(Root);
+  Result := False;
 {$ELSE}
   Result := False;
 {$ENDIF}
@@ -1782,7 +1898,7 @@ begin
   if Root = '' then
     Exit;
   if DriveTypeCached(Root, DT) then
-    Exit(DT = DRIVE_REMOTE);
+    Exit((DT = DRIVE_REMOTE) or (DT = DRIVE_NO_ROOT_DIR) or (DT = DRIVE_UNKNOWN));
   if TThread.CurrentThread.ThreadID = MainThreadID then
   begin
     EnsureDriveTypeAsync(Root);
@@ -1815,15 +1931,8 @@ begin
     ARemote := DT = DRIVE_REMOTE;
     Exit(True);
   end;
-  if TThread.CurrentThread.ThreadID = MainThreadID then
-  begin
-    EnsureDriveTypeAsync(Root);
-    Exit(False);
-  end;
-  DT := GetDriveType(PChar(Root));
-  StoreDriveType(Root, DT);
-  ARemote := DT = DRIVE_REMOTE;
-  Result := True;
+  EnsureDriveTypeAsync(Root);
+  Result := False;
 {$ELSE}
   Result := True;
 {$ENDIF}
@@ -1980,7 +2089,7 @@ begin
   Result := ArchiveCanEnter(APath);
 end;
 
-function NetworkFolderPath: string;
+function QueryNetworkFolder: string;
 {$IFDEF MSWINDOWS}
 var
   Pidl: PItemIDList;
@@ -2007,6 +2116,74 @@ begin
   Result := '\\';
 end;
 {$ENDIF}
+
+procedure EnsureNetworkFolderAsync;
+begin
+  if not Assigned(GDriveTypeLock) then
+    Exit;
+  GDriveTypeLock.Enter;
+  try
+    if (GNetFolder <> '') or GNetFolderBusy then
+      Exit;
+    GNetFolderBusy := True;
+  finally
+    GDriveTypeLock.Leave;
+  end;
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      S: string;
+    begin
+      S := QueryNetworkFolder;
+      if S = '' then
+        S := '\\';
+      if not Assigned(GDriveTypeLock) then
+        Exit;
+      GDriveTypeLock.Enter;
+      try
+        GNetFolder := S;
+        GNetFolderBusy := False;
+      finally
+        GDriveTypeLock.Leave;
+      end;
+    end).Start;
+end;
+
+function NetworkFolderPath: string;
+begin
+  { CSIDL_NETWORK при выключенной сети не возвращается и вешает UI.
+    Крошки и «..» зовут это на каждой перерисовке. }
+  Result := '';
+  if Assigned(GDriveTypeLock) then
+  begin
+    GDriveTypeLock.Enter;
+    try
+      Result := GNetFolder;
+    finally
+      GDriveTypeLock.Leave;
+    end;
+  end;
+  if Result <> '' then
+    Exit;
+  if TThread.CurrentThread.ThreadID = MainThreadID then
+  begin
+    EnsureNetworkFolderAsync;
+    Exit('\\');
+  end;
+  Result := QueryNetworkFolder;
+  if Result = '' then
+    Result := '\\';
+  if Assigned(GDriveTypeLock) then
+  begin
+    GDriveTypeLock.Enter;
+    try
+      if GNetFolder = '' then
+        GNetFolder := Result;
+    finally
+      GDriveTypeLock.Leave;
+    end;
+  end;
+end;
 
 function ParentOfBrowsablePath(const APath: string): string;
 {$IFDEF MSWINDOWS}
@@ -2080,7 +2257,8 @@ function ResolveStartupTabPath(const APath: string): string;
 var
   P, Parent: string;
   Letter: Char;
-  Mask, Kind: DWORD;
+  Mask: DWORD;
+  Kind: Cardinal;
   Guard: Integer;
   Arc, Inner: string;
 begin
@@ -2099,7 +2277,12 @@ begin
     Mask := GetLogicalDrives;
     if (Mask and (1 shl (Ord(Letter) - Ord('A')))) = 0 then
       Exit('C:\');
-    Kind := GetDriveType(PChar(string(Letter) + ':\'));
+    if not DriveTypeCached(string(Letter) + ':\', Kind) then
+    begin
+      { Старт с сетевой буквы не должен ждать GetDriveType. }
+      EnsureDriveTypeAsync(string(Letter) + ':\');
+      Exit(P);
+    end;
     if Kind = DRIVE_REMOTE then
       Exit(P);
     if (Kind = DRIVE_NO_ROOT_DIR) or (Kind = DRIVE_UNKNOWN) then
@@ -2266,24 +2449,92 @@ begin
   end;
 end;
 
+function MapLinkCached(const ARoot: string; out ALink: TMapLink): Boolean;
+begin
+  Result := False;
+  FillChar(ALink, SizeOf(ALink), 0);
+  if not Assigned(GDriveTypeLock) or not Assigned(GMapLinks) then
+    Exit;
+  GDriveTypeLock.Enter;
+  try
+    Result := GMapLinks.TryGetValue(ARoot, ALink) and (ALink.ProbeGen = GMapGen);
+  finally
+    GDriveTypeLock.Leave;
+  end;
+end;
+
+procedure EnsureMapLinkAsync(const ARoot: string);
+var
+  Root: string;
+  Gen: Integer;
+begin
+  Root := ARoot;
+  if (Root = '') or not Assigned(GDriveTypeLock) or not Assigned(GMapBusy) then
+    Exit;
+  GDriveTypeLock.Enter;
+  try
+    Gen := GMapGen;
+    if Assigned(GMapLinks) and GMapLinks.ContainsKey(Root) and
+       (GMapLinks[Root].ProbeGen = Gen) then
+      Exit;
+    if GMapBusy.ContainsKey(Root) and (GMapBusy[Root] = Gen) then
+      Exit;
+    GMapBusy.AddOrSetValue(Root, Gen);
+  finally
+    GDriveTypeLock.Leave;
+  end;
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Buf: array[0..1023] of Char;
+      Len, Code: DWORD;
+      Link: TMapLink;
+      Letter: string;
+    begin
+      Letter := Copy(Root, 1, 2);
+      Len := Length(Buf);
+      FillChar(Buf, SizeOf(Buf), 0);
+      Code := WNetGetConnection(PChar(Letter), Buf, Len);
+      Link.Connected := Code = NO_ERROR;
+      Link.Unc := '';
+      if Buf[0] <> #0 then
+        Link.Unc := ExcludeTrailingPathDelimiter(string(PChar(@Buf[0])));
+      Link.ProbeGen := Gen;
+      if not Assigned(GDriveTypeLock) then
+        Exit;
+      GDriveTypeLock.Enter;
+      try
+        if (Gen = GMapGen) and Assigned(GMapLinks) then
+          GMapLinks.AddOrSetValue(Root, Link);
+        if Assigned(GMapBusy) then
+          GMapBusy.Remove(Root);
+      finally
+        GDriveTypeLock.Leave;
+      end;
+    end).Start;
+end;
+
 function MappedDriveUncRaw(const ARoot: string; out AConnected: Boolean): string;
 var
-  LocalName: string;
-  Buf: array[0..1023] of Char;
-  Len: DWORD;
-  Code: DWORD;
+  Root: string;
+  Link: TMapLink;
 begin
   Result := '';
-  AConnected := False;
+  AConnected := True;
   if (Length(ARoot) < 2) or (ARoot[2] <> ':') then
+  begin
+    AConnected := False;
     Exit;
-  LocalName := UpCase(ARoot[1]) + ':';
-  Len := Length(Buf);
-  FillChar(Buf, SizeOf(Buf), 0);
-  Code := WNetGetConnection(PChar(LocalName), Buf, Len);
-  AConnected := Code = NO_ERROR;
-  if Buf[0] <> #0 then
-    Result := ExcludeTrailingPathDelimiter(string(PChar(@Buf[0])));
+  end;
+  Root := UpCase(ARoot[1]) + ':\';
+  if MapLinkCached(Root, Link) then
+  begin
+    Result := Link.Unc;
+    AConnected := Link.Connected;
+    Exit;
+  end;
+  { WNetGetConnection на мёртвой шаре не возвращается. UI его не ждёт. }
+  EnsureMapLinkAsync(Root);
 end;
 
 function NetworkDriveConnected(const ARoot: string): Boolean;
@@ -2370,12 +2621,59 @@ begin
   end;
 end;
 
+function AdoptDriveKind(var AInfo: TDriveInfo): Boolean;
+var
+  DT: Cardinal;
+begin
+  Result := False;
+  if (AInfo.Root = '') or (AInfo.Kind = dkNetHood) or (AInfo.Kind = dkDevice) then
+    Exit;
+  if not DriveTypeCached(AInfo.Root, DT) then
+  begin
+    EnsureDriveTypeAsync(AInfo.Root);
+    Exit;
+  end;
+  if DT = DRIVE_REMOTE then
+  begin
+    if AInfo.Kind <> dkNetwork then
+    begin
+      AInfo.Kind := dkNetwork;
+      Result := True;
+    end;
+    if AInfo.RemotePath = '' then
+    begin
+      AInfo.RemotePath := MappedDriveUnc(AInfo.Root);
+      if AInfo.RemotePath <> '' then
+        Result := True;
+    end;
+    Exit;
+  end;
+  if AInfo.Kind <> dkUnknown then
+    Exit;
+  case DT of
+    DRIVE_REMOVABLE:
+      AInfo.Kind := dkRemovable;
+    DRIVE_CDROM:
+      AInfo.Kind := dkOptical;
+    DRIVE_RAMDISK:
+      AInfo.Kind := dkSSD;
+    DRIVE_FIXED:
+      if DriveIncursSeekPenalty(AInfo.Root) then
+        AInfo.Kind := dkHDD
+      else
+        AInfo.Kind := dkSSD;
+  else
+    Exit;
+  end;
+  Result := True;
+end;
+
 function CollectDrives: TArray<TDriveInfo>;
 var
   Mask: DWORD;
   I: Integer;
   Root: string;
-  DT: UINT;
+  DT: Cardinal;
   Info: TDriveInfo;
 begin
   SetLength(Result, 0);
@@ -2385,7 +2683,19 @@ begin
     if (Mask and (1 shl I)) = 0 then
       Continue;
     Root := Char(Ord('A') + I) + ':\';
-    DT := GetDriveType(PChar(Root));
+    if not DriveTypeCached(Root, DT) then
+    begin
+      { GetDriveType на отключённом сетевом диске вешает вызывающий поток. }
+      EnsureDriveTypeAsync(Root);
+      Info := Default(TDriveInfo);
+      Info.Root := Root;
+      Info.Letter := Char(Ord('A') + I) + ':';
+      Info.Kind := dkUnknown;
+      Info.Ready := True;
+      SetLength(Result, Length(Result) + 1);
+      Result[High(Result)] := Info;
+      Continue;
+    end;
     case DT of
       DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_REMOTE, DRIVE_CDROM, DRIVE_RAMDISK: ;
     else
@@ -2577,13 +2887,121 @@ begin
   Result.Ready := True;
 end;
 
+function CopyPortable(out AHave: Boolean): TArray<TDriveInfo>;
+begin
+  SetLength(Result, 0);
+  AHave := False;
+  if not Assigned(GDriveTypeLock) then
+    Exit;
+  GDriveTypeLock.Enter;
+  try
+    AHave := GPortableHave;
+    if AHave then
+      Result := Copy(GPortable);
+  finally
+    GDriveTypeLock.Leave;
+  end;
+end;
+
+procedure StorePortable(const ADevs: TArray<TDriveInfo>);
+begin
+  if not Assigned(GDriveTypeLock) then
+    Exit;
+  GDriveTypeLock.Enter;
+  try
+    GPortable := Copy(ADevs);
+    GPortableHave := True;
+    GPortableBusy := False;
+    Inc(GPortableGen);
+  finally
+    GDriveTypeLock.Leave;
+  end;
+end;
+
+procedure EnsurePortableAsync;
+begin
+  if not Assigned(GDriveTypeLock) then
+    Exit;
+  GDriveTypeLock.Enter;
+  try
+    if GPortableHave or GPortableBusy then
+      Exit;
+    GPortableBusy := True;
+  finally
+    GDriveTypeLock.Leave;
+  end;
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Devs: TArray<TDriveInfo>;
+      Hr: HRESULT;
+    begin
+      Hr := CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
+      try
+        try
+          Devs := CollectPortableDevices;
+          StorePortable(Devs);
+        except
+          if Assigned(GDriveTypeLock) then
+          begin
+            GDriveTypeLock.Enter;
+            try
+              GPortableBusy := False;
+            finally
+              GDriveTypeLock.Leave;
+            end;
+          end;
+        end;
+      finally
+        if Succeeded(Hr) then
+          CoUninitialize;
+      end;
+    end).Start;
+end;
+
+function PlacesGeneration: Integer;
+begin
+  Result := 0;
+  if not Assigned(GDriveTypeLock) then
+    Exit;
+  GDriveTypeLock.Enter;
+  try
+    Result := GPortableGen;
+  finally
+    GDriveTypeLock.Leave;
+  end;
+end;
+
+procedure ForgetMappedDriveLinks;
+begin
+  if Assigned(GDriveTypeLock) then
+  begin
+    GDriveTypeLock.Enter;
+    try
+      Inc(GMapGen);
+      if Assigned(GMapLinks) then
+        GMapLinks.Clear;
+      if Assigned(GMapBusy) then
+        GMapBusy.Clear;
+      GPortableHave := False;
+    finally
+      GDriveTypeLock.Leave;
+    end;
+  end;
+  { Зависший EnumObjects «Этого компьютера» второй раз не запускаем. }
+  EnsurePortableAsync;
+end;
+
 function CollectAllPlaces(AIncludeNetwork: Boolean): TArray<TDriveInfo>;
 var
   Drives, Devs: TArray<TDriveInfo>;
   I, N: Integer;
+  HavePortable: Boolean;
 begin
   Drives := CollectDrives;
-  Devs := CollectPortableDevices;
+  Devs := CopyPortable(HavePortable);
+  if not HavePortable then
+    EnsurePortableAsync;
   N := Length(Drives) + Length(Devs);
   if AIncludeNetwork then
     Inc(N);
@@ -2609,6 +3027,20 @@ end;
 function NetworkDriveConnected(const ARoot: string): Boolean;
 begin
   Result := True;
+end;
+
+procedure ForgetMappedDriveLinks;
+begin
+end;
+
+function PlacesGeneration: Integer;
+begin
+  Result := 0;
+end;
+
+function AdoptDriveKind(var AInfo: TDriveInfo): Boolean;
+begin
+  Result := False;
 end;
 
 function CollectAllPlaces(AIncludeNetwork: Boolean): TArray<TDriveInfo>;
@@ -2650,7 +3082,7 @@ var
   Mask: DWORD;
   I: Integer;
   Root: string;
-  DT: UINT;
+  DT: Cardinal;
   Entry: TFileEntry;
   LabelBuf: array[0..MAX_PATH] of Char;
   Dummy: DWORD;
@@ -2664,21 +3096,31 @@ begin
     if (Mask and (1 shl I)) = 0 then
       Continue;
     Root := Char(Ord('A') + I) + ':\';
-    DT := GetDriveType(PChar(Root));
+    Entry := Default(TFileEntry);
+    Entry.FullPath := Root;
+    Entry.IsDirectory := True;
+    Entry.Name := Root;
+    if not DriveTypeCached(Root, DT) then
+    begin
+      { Метка тома на отключённой шаре не возвращается. }
+      EnsureDriveTypeAsync(Root);
+      PrepareFileEntry(Entry);
+      AList.Add(Entry);
+      Result := True;
+      Continue;
+    end;
     case DT of
       DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_REMOTE, DRIVE_CDROM, DRIVE_RAMDISK: ;
     else
       Continue;
     end;
-    Entry := Default(TFileEntry);
-    Entry.FullPath := Root;
-    Entry.IsDirectory := True;
-    FillChar(LabelBuf, SizeOf(LabelBuf), 0);
-    if GetVolumeInformation(PChar(Root), LabelBuf, Length(LabelBuf),
-      nil, Dummy, Dummy, nil, 0) and (LabelBuf[0] <> #0) then
-      Entry.Name := string(LabelBuf) + ' (' + Char(Ord('A') + I) + ':)'
-    else
-      Entry.Name := Root;
+    if DT <> DRIVE_REMOTE then
+    begin
+      FillChar(LabelBuf, SizeOf(LabelBuf), 0);
+      if GetVolumeInformation(PChar(Root), LabelBuf, Length(LabelBuf),
+        nil, Dummy, Dummy, nil, 0) and (LabelBuf[0] <> #0) then
+        Entry.Name := string(LabelBuf) + ' (' + Char(Ord('A') + I) + ':)';
+    end;
     PrepareFileEntry(Entry);
     AList.Add(Entry);
     Result := True;
@@ -3390,6 +3832,27 @@ begin
     Result := ExtractShellItemToTemp(APath, ALocalPath);
 end;
 
+function AvoidNetIcon(const APath: string): Boolean;
+{$IFDEF MSWINDOWS}
+var
+  Root: string;
+  DT: Cardinal;
+{$ENDIF}
+begin
+  { SHGetFileInfo по UNC и мёртвой шаре уходит в UI через оболочку. }
+  if IsUncPath(APath) or IsVibeNetworkPath(APath) then
+    Exit(True);
+  Result := False;
+{$IFDEF MSWINDOWS}
+  Root := DriveRootOf(APath);
+  if Root = '' then
+    Exit;
+  if DriveTypeCached(Root, DT) then
+    Exit(DT = DRIVE_REMOTE);
+  Result := True;
+{$ENDIF}
+end;
+
 function ExtNeedsCustomIcon(const AExt: string): Boolean;
 var
   Ext: string;
@@ -3418,8 +3881,7 @@ begin
   begin
     AEntry.IconKey := '#dir';
     { На шаре не тянуть SHGetFileInfo по полному UNC — только тип #dir. }
-    AEntry.NeedsCustomIcon := not IsRemotePath(AEntry.FullPath) and
-      not UiSkipNetworkTouch(AEntry.FullPath);
+    AEntry.NeedsCustomIcon := not AvoidNetIcon(AEntry.FullPath);
     AEntry.DisplayName := AEntry.Name;
     if AEntry.Extension <> '' then
       AEntry.DisplayType := AEntry.Extension
@@ -3436,7 +3898,8 @@ begin
       AEntry.IconKey := '#file'
     else
       AEntry.IconKey := Ext;
-    AEntry.NeedsCustomIcon := ExtNeedsCustomIcon(Ext);
+    AEntry.NeedsCustomIcon := ExtNeedsCustomIcon(Ext) and
+      not AvoidNetIcon(AEntry.FullPath);
     AEntry.DisplayName := ChangeFileExt(AEntry.Name, '');
     AEntry.DisplayType := UpperCase(Copy(AEntry.Extension, 2, 10));
     AEntry.DisplaySize := FormatFileSize(AEntry.Size);
@@ -4189,6 +4652,30 @@ begin
     (ACode = 67) or (ACode = 1203) or (ACode = 1231) or (ACode = 1222);
 end;
 
+function DirLoadIsRemote(const APath: string): Boolean;
+{$IFDEF MSWINDOWS}
+var
+  Root: string;
+  DT: Cardinal;
+{$ENDIF}
+begin
+  if IsUncPath(APath) then
+    Exit(True);
+{$IFDEF MSWINDOWS}
+  Root := DriveRootOf(APath);
+  if Root = '' then
+    Exit(False);
+  if DriveTypeCached(Root, DT) then
+    Exit((DT = DRIVE_REMOTE) or (DT = DRIVE_NO_ROOT_DIR) or (DT = DRIVE_UNKNOWN));
+  { Не ждать GetDriveType. Неизвестный том читаем как сеть:
+    локальный диск отвечает на пробу сразу, мёртвая шара обрывается за 2.5 с. }
+  EnsureDriveTypeAsync(Root);
+  Result := True;
+{$ELSE}
+  Result := False;
+{$ENDIF}
+end;
+
 function NetErrorText(ACode: DWORD): string;
 begin
   if (ACode = ERROR_ACCESS_DENIED) or (ACode = ERROR_LOGON_FAILURE) or
@@ -4201,6 +4688,22 @@ begin
     Result := L('model.server.down')
   else if ACode <> 0 then
     Result := L('model.open.folder')
+  else
+    Result := L('model.server.down');
+end;
+
+function OpenProbeError(const APath: string; ACode: DWORD): string;
+begin
+  { Пустой привод отвечает сразу. Отмена пробы мёртвой шары — не этот код. }
+  if (ACode = ERROR_NOT_READY) or (ACode = ERROR_NO_MEDIA_IN_DRIVE) or
+     (ACode = ERROR_NOT_DOS_DISK) or (ACode = ERROR_INVALID_DRIVE) or
+     (ACode = ERROR_UNRECOGNIZED_VOLUME) then
+    Result := Lf('model.open.path', [APath])
+  else if (ACode = ERROR_ACCESS_DENIED) or (ACode = ERROR_LOGON_FAILURE) or
+          (ACode = ERROR_INVALID_PASSWORD) or
+          (ACode = ERROR_SESSION_CREDENTIAL_CONFLICT) or
+          (ACode = ERROR_NETWORK_ACCESS_DENIED) then
+    Result := NetErrorText(ACode)
   else
     Result := L('model.server.down');
 end;
@@ -4235,7 +4738,7 @@ var
   Batch: TProc;
   Denied: Boolean;
 begin
-  Remote := IsRemotePath(FPath);
+  Remote := DirLoadIsRemote(FPath);
   Denied := False;
   GShellUiOnce := 1;
 {$IFDEF MSWINDOWS}
@@ -4266,8 +4769,20 @@ begin
       begin
         if SplitArchivePath(FPath, Arc, Inner) then
           ListZipBranch(Arc, Inner, Entries)
-        else if (not IsVirtualShellPath(FPath)) and
-                (Remote or TDirectory.Exists(FPath)) then
+        else if Remote and not IsVirtualShellPath(FPath) then
+        begin
+          if not ProbeDirectoryOpen(FPath, 2500, ProbeErr) then
+          begin
+            SendError(OpenProbeError(FPath, ProbeErr));
+            Exit;
+          end;
+          CollectBranchFiles(FPath, Entries, FShowHidden,
+            function: Boolean
+            begin
+              Result := Terminated;
+            end);
+        end
+        else if (not IsVirtualShellPath(FPath)) and TDirectory.Exists(FPath) then
           CollectBranchFiles(FPath, Entries, FShowHidden,
             function: Boolean
             begin
@@ -4293,13 +4808,7 @@ begin
         begin
           if not ProbeDirectoryOpen(FPath, 2500, ProbeErr) then
           begin
-            if (ProbeErr = ERROR_ACCESS_DENIED) or (ProbeErr = ERROR_LOGON_FAILURE) or
-               (ProbeErr = ERROR_INVALID_PASSWORD) or
-               (ProbeErr = ERROR_SESSION_CREDENTIAL_CONFLICT) or
-               (ProbeErr = ERROR_NETWORK_ACCESS_DENIED) then
-              SendError(NetErrorText(ProbeErr))
-            else
-              SendError(L('model.server.down'));
+            SendError(OpenProbeError(FPath, ProbeErr));
             Exit;
           end;
         end;
@@ -4518,30 +5027,37 @@ initialization
   GDriveTypeLock := TCriticalSection.Create;
   GDriveTypeCache := TDictionary<string, Cardinal>.Create;
   GDriveTypePending := TDictionary<string, Boolean>.Create;
+  GMapLinks := TDictionary<string, TMapLink>.Create;
+  GMapBusy := TDictionary<string, Integer>.Create;
   GLiveReadLock := TCriticalSection.Create;
   GLiveReads := TDictionary<string, TThread>.Create;
+  {$IFDEF MSWINDOWS}
   TThread.CreateAnonymousThread(
     procedure
     var
       Mask: DWORD;
       I: Integer;
       Root: string;
-      DT: Cardinal;
     begin
+      { По букве свой поток: одна мёртвая шара не держит остальные и UI. }
       Mask := GetLogicalDrives;
       for I := 0 to 25 do
       begin
         if (Mask and (1 shl I)) = 0 then
           Continue;
         Root := Char(Ord('A') + I) + ':\';
-        DT := GetDriveType(PChar(Root));
-        StoreDriveType(Root, DT);
+        EnsureDriveTypeAsync(Root);
       end;
+      EnsureNetworkFolderAsync;
+      EnsurePortableAsync;
     end).Start;
+  {$ENDIF}
 
 finalization
   FreeAndNil(GLiveReads);
   FreeAndNil(GLiveReadLock);
+  FreeAndNil(GMapBusy);
+  FreeAndNil(GMapLinks);
   FreeAndNil(GDriveTypePending);
   FreeAndNil(GDriveTypeCache);
   FreeAndNil(GDriveTypeLock);

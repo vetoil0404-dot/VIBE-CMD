@@ -35,7 +35,6 @@ type
 
   TQuickViewEvent = procedure(Sender: TObject; const APath: string) of object;
   TStatusViewEvent = procedure(Sender: TObject; AMode: TPanelViewMode) of object;
-  TMouseModeEvent = procedure(Sender: TObject; AExplorer: Boolean) of object;
   TPathChangedEvent = procedure(Sender: TObject; const APath: string) of object;
   TRecycleActEvent = procedure(Sender: TObject; AEmpty: Boolean) of object;
   TPinDockEvent = procedure(Sender: TObject; const APath: string) of object;
@@ -136,6 +135,16 @@ type
     FCrumbsHost: TLayout;
     FPathEdit: TFluentEdit;
     FCrumbPaths: TStringList;
+    FCrumbNames: TStringList;
+    FCrumbEllipsis: TControl;
+    FCrumbHideFrom: Integer;
+    FCrumbHideTo: Integer;
+    FCrumbKey: string;
+    FCrumbContentW: Single;
+    FCrumbBusy: Boolean;
+    FCrumbMenu: TPopup;
+    FCrumbMenuTimer: TTimer;
+    FCrumbMenuAway: Integer;
     FCrumbHoverIdx: Integer;
     FEndingPathEdit: Boolean;
     FLongClickTimer: TTimer;
@@ -175,7 +184,6 @@ type
     FPendingExplorerMenu: Boolean;
     FMenuAnchor: TPointF;
     FMenuAnchorOn: Boolean;
-    FMouseModeMenu: TFluentPopupMenu;
     FDropHighlightIndex: Integer;
     FDropTargetHot: Boolean;
     FThumbTimer: TTimer;
@@ -185,17 +193,31 @@ type
     FThumbIconKey: string;
     FThumbDirty: Boolean;
     FThumbMoveTick: UInt64;
+    { Останній зсув виду — вибіг коліщатка, не смуга і не стрибок. }
+    FThumbFromWheel: Boolean;
+    FWarmPath: string;
+    FWarmTick: UInt64;
+    FWarmDone: Boolean;
+    { Прогрів став, бо кеш уже повний. Скрол дозволяє ще одну спробу. }
+    FWarmFull: Boolean;
     FIconGen: Integer;
     FMetaGen: Integer;
     FFolderSizeGen: Integer;
     FShowFolderSizes: Boolean;
-    FManualSizePath: string;
+    FManualPaths: TStringList;
+    FManualSig: string;
     FManualAwait: Boolean;
-    FManualPolled: TFolderSizeStatus;
     FSizePaintDue: Boolean;
     FSizeSortPending: Boolean;
+    { Включение показа из окна настроек: очередь ставит следующий тик, не клик. }
+    FSizeModeDirty: Boolean;
     FSizePaintTick: UInt64;
     FSizeSortTick: UInt64;
+    { Кадр, для которого видимые объёмы уже заказаны. Пустой — заказать снова. }
+    FSizeKey: string;
+    FSizeWarmPath: string;
+    { Прогрёв соседей для этого кадра больше не находит папок. }
+    FSizeWarmDone: Boolean;
     FDirChangeTimer: TTimer;
     FDirChangePaths: TStringList;
     FWatchRetryTimer: TTimer;
@@ -220,6 +242,7 @@ type
     FLoadWatchTimer: TTimer;
     FNetPulseTimer: TTimer;
     FNetPulseBusy: Boolean;
+    FNetListTimer: TTimer;
     FScrollTick: Cardinal;
     FRetryBtn: TFluentButton;
     FParentRetryRect: TRectF;
@@ -246,8 +269,8 @@ type
     FOnActivate: TNotifyEvent;
     FOnCursorChange: TNotifyEvent;
     FOnStatusView: TStatusViewEvent;
-    FOnMouseModePick: TMouseModeEvent;
     FOnListReady: TNotifyEvent;
+    FOnStatusChrome: TNotifyEvent;
     FOnDropCopyMove: TPanelCopyMoveEvent;
     FPreview: TFilePreview;
     FDestroying: Boolean;
@@ -308,6 +331,7 @@ type
     FBtnDetails: TRectangle;
     FBtnTiles: TRectangle;
     FBtnQuickView: TRectangle;
+    FBtnBranch: TRectangle;
 
     // Реализация интерфейса ISelectionAdapter
     function GetItemCount: Integer;
@@ -359,7 +383,12 @@ type
     procedure PollManualSize;
     function EntryAccountedSize(const AEntry: TFileEntry): Int64;
     procedure SyncFolderSizeRoot;
+    function FolderSizeCandidate(const AEntry: TFileEntry): Boolean;
+    function FolderSizeOrderRange(out AStart, AEnd: Integer): Boolean;
+    procedure OrderVisibleFolderSizes;
+    procedure OrderIdleFolderSizes(out AHold: Boolean);
     procedure QueueFolderSizes(AList: uFileModel.TFileEntryList);
+    procedure ApplyShownFolderSizes;
     procedure FolderSizeWake;
     function ShowsParentRow(const APath: string): Boolean;
     function HasParentDirectory: Boolean;
@@ -372,6 +401,10 @@ type
     function PathIsAncestor(const AParent, AChild: string): Boolean;
     procedure StopPanelAnim;
     procedure NoteFolderAnim(const AOld, ANew: string);
+    function OrdinaryAnimPath(const APath: string): Boolean;
+    function AnimHoldCovers: Boolean;
+    procedure DrawAnimHold(Canvas: TCanvas; const AView: TRectF);
+    procedure DropFolderHold;
     procedure PlayFolderAnim;
     function AnimProgress: Single;
     procedure DrawFolderAnimOverlay(Canvas: TCanvas; VPos, ViewH, W, AProgress: Single);
@@ -406,21 +439,24 @@ type
     procedure ApplyMarkSelection(APaint: Boolean);
     procedure FinishMarkGesture(X, Y: Single; AKeepClick: Boolean);
     procedure OpenExplorerItemMenu(AVisualIdx: Integer);
-    procedure ShowMouseModeMenu;
-    procedure MouseModeExplorerClick(Sender: TObject);
-    procedure MouseModeVibeClick(Sender: TObject);
     procedure PaintBoxDblClick(Sender: TObject);
     procedure PanelMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
 
     procedure DoAddTab(const APath: string; Activate: Boolean);
     procedure UpdatePathLabel;
     procedure RebuildBreadcrumbs;
+    procedure CrumbsBoxResize(Sender: TObject);
     function HitCrumbIndex(AContentX: Single): Integer;
     procedure CrumbsMouseDown(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Single);
     procedure CrumbsMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
     procedure CrumbsMouseLeave(Sender: TObject);
     procedure SetCrumbHover(AIndex: Integer);
+    procedure CloseCrumbSkipMenu;
+    procedure ShowCrumbSkipMenu;
+    procedure CrumbMenuTick(Sender: TObject);
+    function CrumbPointerHot(ACtrl: TControl): Boolean;
+    function CrumbMenuPointerHot: Boolean;
     procedure BeginPathEdit;
     procedure EndPathEdit(AApply: Boolean);
     procedure PathEditKeyDown(Sender: TObject; var Key: Word; var KeyChar: WideChar;
@@ -465,6 +501,9 @@ type
     procedure BtnDetailsClick(Sender: TObject);
     procedure BtnTilesClick(Sender: TObject);
     procedure BtnQuickViewClick(Sender: TObject);
+    procedure BtnBranchClick(Sender: TObject);
+    function BranchButtonWanted: Boolean;
+    procedure SyncStatusButtons;
     procedure PreviewCloseClick(Sender: TObject);
     procedure SyncPreviewList;
     procedure ApplyPreviewChrome;
@@ -493,6 +532,7 @@ type
     procedure PublishNetworkList;
     procedure StoreNetPrefs;
     procedure NetSessionChanged(Sender: TObject);
+    procedure NetListTick(Sender: TObject);
     procedure NetPrefsChanged(Sender: TObject);
     procedure NetScanClick(Sender: TObject);
     procedure NetStopClick(Sender: TObject);
@@ -594,6 +634,7 @@ type
     procedure ThumbTimerTick(Sender: TObject);
     procedure RefreshThumbs;
     procedure OrderVisibleThumbs;
+    procedure OrderIdleThumbs(out AHold: Boolean);
     function ThumbOrderRange(out AStart, AEnd: Integer): Boolean;
     procedure DirChangeTimerTick(Sender: TObject);
     procedure WatchRetryTick(Sender: TObject);
@@ -803,8 +844,8 @@ type
     property OnPinDock: TPinDockEvent read FOnPinDock write FOnPinDock;
     property OnCursorChange: TNotifyEvent read FOnCursorChange write FOnCursorChange;
     property OnStatusView: TStatusViewEvent read FOnStatusView write FOnStatusView;
-    property OnMouseModePick: TMouseModeEvent read FOnMouseModePick write FOnMouseModePick;
     property OnListReady: TNotifyEvent read FOnListReady write FOnListReady;
+    property OnStatusChrome: TNotifyEvent read FOnStatusChrome write FOnStatusChrome;
     property OnDropCopyMove: TPanelCopyMoveEvent read FOnDropCopyMove write FOnDropCopyMove;
     function IsOffline: Boolean;
     function IsPreviewActive: Boolean;
@@ -823,6 +864,7 @@ type
     function FooterHost: TFmxObject;
     function FooterOffset: Single;
     function ViewButtonsLeft: Single;
+    function StatusStripReserve: Single;
     function StatusCaption: string;
     procedure SetStatusRightInset(ARight: Single);
   end;
@@ -848,6 +890,39 @@ type
     Paths: TArray<string>;
     OleFiles: TArray<string>;
   end;
+
+  TCrumbSkipPopup = class(TPopup)
+  private
+    FPanel: TFilePanel;
+    FColors: TThemeColors;
+    FHost: TRectangle;
+    FList: TLayout;
+    FShadow: TShadowEffect;
+    FLayout: TTextLayout;
+    FBodyW: Single;
+    procedure ItemEnter(Sender: TObject);
+    procedure ItemLeave(Sender: TObject);
+    procedure ItemClick(Sender: TObject);
+    procedure SyncSize;
+  public
+    constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
+    procedure ClearItems;
+    procedure AddFolder(const ACaption, APath: string);
+    procedure ApplyTheme(const AColors: TThemeColors);
+    procedure PopupAt(const AScreen: TPointF);
+    function ContainsScreen(const AScreen: TPointF): Boolean;
+    property Panel: TFilePanel read FPanel write FPanel;
+  end;
+
+const
+  CrumbSepTag = -1;
+  CrumbEllipsisTag = -2;
+  CrumbEllipsisChar = #$2026;
+  CrumbMenuShadowL = 18;
+  CrumbMenuShadowT = 14;
+  CrumbMenuShadowR = 18;
+  CrumbMenuShadowB = 22;
 
 var
   GFileDrag: TInAppFileDrag;
@@ -1001,8 +1076,9 @@ const
   TILE_TEXT_ZONE = 45;
   SCROLLBAR_RESERVE = 18;
   MAX_DIR_HISTORY = 80;
-  { Колесо списку. Ті самі числа, що в доці. Вибіг короткий, край без пружини. }
-  WHEEL_SCALE = 0.30;
+  { Колесо списку. Крок більший за док: ~3 рядки на щілину.
+    Вибіг короткий, край без пружини. }
+  WHEEL_SCALE = 0.60;
   WHEEL_FRICTION = 0.82;
   WHEEL_APPROACH = 0.075;
   WHEEL_VEL_KICK = 0.08;
@@ -1079,6 +1155,10 @@ begin
   FDropTargetHot := False;
   FShowHiddenFiles := False;
   FShowFolderSizes := True;
+  FManualPaths := TStringList.Create;
+  FManualPaths.CaseSensitive := False;
+  FManualPaths.Duplicates := dupIgnore;
+  FManualSig := '';
   FShowDriveBar := True;
   FShowDriveHome := False;
   FHomeClosedAt := 0;
@@ -1102,6 +1182,9 @@ begin
   FPendingExplorerMenu := False;
   FPendingNetHistMenu := False;
   FCrumbPaths := TStringList.Create;
+  FCrumbNames := TStringList.Create;
+  FCrumbHideFrom := -1;
+  FCrumbHideTo := -1;
   FThumbTimer := TTimer.Create(Self);
   FThumbTimer.Interval := 40;
   FThumbTimer.Enabled := False;
@@ -1110,6 +1193,11 @@ begin
   FThumbIconKey := '';
   FThumbDirty := False;
   FThumbMoveTick := 0;
+  FThumbFromWheel := False;
+  FWarmPath := '';
+  FWarmTick := 0;
+  FWarmDone := False;
+  FWarmFull := False;
   if GFilePanels <> nil then
     GFilePanels.Add(Self);
   if Assigned(GlobalFolderSizes) then
@@ -1150,6 +1238,10 @@ begin
   FNetPulseTimer.Enabled := False;
   FNetPulseTimer.OnTimer := NetPulseTick;
   FNetPulseBusy := False;
+  FNetListTimer := TTimer.Create(Self);
+  FNetListTimer.Interval := 120;
+  FNetListTimer.Enabled := False;
+  FNetListTimer.OnTimer := NetListTick;
   FKeepSelPaths := TStringList.Create;
   FKeepSelPaths.CaseSensitive := False;
   FLongClickTimer := TTimer.Create(Self);
@@ -1216,6 +1308,7 @@ begin
     FPreview.OnClose := nil;
     FPreview.ClearPreview;
   end;
+  FreeAndNil(FManualPaths);
   FreeAndNil(FKeepSelPaths);
   FreeAndNil(FFilterMap);
   FreeAndNil(FColMeasure);
@@ -1230,6 +1323,8 @@ begin
     FLoadWatchTimer.Enabled := False;
   if Assigned(FNetPulseTimer) then
     FNetPulseTimer.Enabled := False;
+  if Assigned(FNetListTimer) then
+    FNetListTimer.Enabled := False;
   if Assigned(FDragPollTimer) then
     FDragPollTimer.Enabled := False;
   if Assigned(FSelectScrollTimer) then
@@ -1267,6 +1362,11 @@ begin
   FreeAndNil(FTabs);
   FreeAndNil(FDirChangePaths);
   FreeAndNil(FTabsBar);
+  if Assigned(FCrumbMenuTimer) then
+    FCrumbMenuTimer.Enabled := False;
+  if Assigned(FCrumbMenu) and FCrumbMenu.IsOpen then
+    FCrumbMenu.IsOpen := False;
+  FreeAndNil(FCrumbNames);
   FreeAndNil(FCrumbPaths);
   FreeAndNil(FDriveLast);
 
@@ -1626,7 +1726,11 @@ begin
     RebuildFilterMap;
     RestoreFilterIdentity(Paths, Focus, AJump, True);
     FThumbKey := '';
+    FWarmDone := False;
+    FSizeKey := '';
+    FSizeWarmDone := False;
     OrderVisibleThumbs;
+    OrderVisibleFolderSizes;
   finally
     Paths.Free;
   end;
@@ -1731,6 +1835,7 @@ begin
     RebuildContent;
     FThumbKey := '';
     RefreshThumbs;
+    OrderVisibleFolderSizes;
   end;
 end;
 
@@ -1764,6 +1869,7 @@ begin
       FThumbKey := '';
       RefreshThumbs;
     end;
+    OrderVisibleFolderSizes;
   end;
 end;
 
@@ -1921,9 +2027,15 @@ begin
   ButtonsLayout.Width := 96;
   ButtonsLayout.Margins.Rect := TRectF.Create(0, 2, 6, 2);
 
+  FBtnBranch := CreateIconButton(#$E838, BtnBranchClick);
+  FBtnBranch.Visible := False;
   FBtnTiles := CreateIconButton('', BtnTilesClick);
   FBtnDetails := CreateIconButton('', BtnDetailsClick);
   FBtnQuickView := CreateIconButton('', BtnQuickViewClick);
+  TrHint(FBtnBranch, 'panel.hint.branch');
+  TrHint(FBtnTiles, 'cmd.tiles');
+  TrHint(FBtnDetails, 'cmd.details');
+  TrHint(FBtnQuickView, 'cmd.quickview');
 
 
   FChromeStack := TLayout.Create(Self);
@@ -1961,6 +2073,8 @@ begin
   FTopBar.Stroke.Kind := TBrushKind.None;
   FTopBar.Fill.Kind := TBrushKind.Solid;
   FTopBar.Fill.Color := TAlphaColors.Null;
+  FTopBar.ShowHint := False;
+  FTopBar.Hint := '';
 
   FBtnBack := TFluentButton.Create(Self);
   FBtnBack.Setup(FTopBar, '', '', fbkSubtle, BtnBackClick);
@@ -2002,15 +2116,21 @@ begin
   FCrumbsBox.ShowScrollBars := False;
   FCrumbsBox.Margins.Rect := TRectF.Create(4, 0, 6, 0);
   FCrumbsBox.HitTest := True;
+  FCrumbsBox.ShowHint := False;
+  FCrumbsBox.Hint := '';
   FCrumbsBox.OnMouseDown := CrumbsMouseDown;
   FCrumbsBox.OnMouseMove := CrumbsMouseMove;
   FCrumbsBox.OnMouseLeave := CrumbsMouseLeave;
+  FCrumbsBox.OnResize := CrumbsBoxResize;
   FCrumbHoverIdx := -1;
 
   FCrumbsHost := TLayout.Create(Self);
   FCrumbsHost.Parent := FCrumbsBox;
   FCrumbsHost.Align := TAlignLayout.None;
   FCrumbsHost.HitTest := False;
+  FCrumbsHost.ShowHint := False;
+  FCrumbsHost.Hint := '';
+  FCrumbsHost.ClipChildren := True;
   FCrumbsHost.Height := 22;
 
   FPathEdit := TFluentEdit.Create(Self);
@@ -2161,6 +2281,13 @@ begin
   end;
 end;
 
+procedure TFilePanel.BtnBranchClick(Sender: TObject);
+begin
+  if Assigned(FOnActivate) then
+    FOnActivate(Self);
+  ToggleBranchView;
+end;
+
 procedure NotifyPreviewSaved(Sender: TObject);
 var
   Path: string;
@@ -2281,6 +2408,7 @@ begin
   SyncPreviewList;
   ApplyPreviewChrome;
   FPreview.LoadFile(APath);
+  UpdateViewButtons;
   if not Was and Assigned(FOnPreviewActive) then
     FOnPreviewActive(Self);
 end;
@@ -2297,6 +2425,7 @@ begin
   if Assigned(FChromeStack) then
     FChromeStack.Visible := True;
   SyncPreviewList;
+  UpdateViewButtons;
   if Was and Assigned(FOnPreviewActive) then
     FOnPreviewActive(Self);
 end;
@@ -2330,23 +2459,99 @@ begin
 end;
 
 procedure TFilePanel.UpdateViewButtons;
+
+  procedure Mark(ABtn: TRectangle; AOn: Boolean);
+  begin
+    if not Assigned(ABtn) or ABtn.IsMouseOver then
+      Exit;
+    if AOn then
+      ABtn.Fill.Color := FColors.AccentSubtle
+    else
+      ABtn.Fill.Color := TAlphaColors.Null;
+  end;
+
 begin
-  if Assigned(FBtnDetails) then
+  Mark(FBtnDetails, ViewMode = vmDetails);
+  Mark(FBtnTiles, ViewMode = vmTiles);
+  Mark(FBtnQuickView, IsPreviewActive);
+  Mark(FBtnBranch, IsBranchView);
+end;
+
+function TFilePanel.BranchButtonWanted: Boolean;
+var
+  Entries: uFileModel.TFileEntryList;
+  Entry: TFileEntry;
+  Path: string;
+begin
+  Path := GetCurrentPathImpl;
+  if IsVibeNetworkPath(Path) or IsUncPath(Path) or IsRemotePath(Path) then
+    Exit(False);
+  { Розкрита гілка не містить рядків-папок. Ховає кнопку лише їх відсутність. }
+  if IsBranchView then
+    Exit(True);
+  if (FActiveTabIndex < 0) or (FActiveTabIndex >= FTabs.Count) then
+    Exit(False);
+  if not FTabs[FActiveTabIndex].Loaded then
   begin
-    if ViewMode = vmDetails then
-      FBtnDetails.Fill.Color := FColors.AccentSubtle
-    else
-      FBtnDetails.Fill.Color := TAlphaColors.Null;
+    if Assigned(FBtnBranch) then
+      Exit(FBtnBranch.Visible);
+    Exit(False);
   end;
-  if Assigned(FBtnTiles) then
+  Entries := FTabs[FActiveTabIndex].Entries;
+  if not Assigned(Entries) then
+    Exit(False);
+  for Entry in Entries do
+    if Entry.IsDirectory then
+      Exit(True);
+  Result := False;
+end;
+
+procedure TFilePanel.SyncStatusButtons;
+var
+  Box: TControl;
+  N: Integer;
+  W, OldW: Single;
+  ShowBranch: Boolean;
+begin
+  if FDestroying then
+    Exit;
+  ShowBranch := BranchButtonWanted;
+  UpdateViewButtons;
+  if not (Assigned(FBtnDetails) and (FBtnDetails.Parent is TControl)) then
   begin
-    if ViewMode = vmTiles then
-      FBtnTiles.Fill.Color := FColors.AccentSubtle
-    else
-      FBtnTiles.Fill.Color := TAlphaColors.Null;
+    if Assigned(FBtnBranch) then
+      FBtnBranch.Visible := ShowBranch;
+    Exit;
   end;
-  if Assigned(FBtnQuickView) then
-    FBtnQuickView.Fill.Color := TAlphaColors.Null;
+  Box := TControl(FBtnDetails.Parent);
+  N := 0;
+  if ShowBranch then
+    Inc(N);
+  if Assigned(FBtnTiles) and FBtnTiles.Visible then
+    Inc(N);
+  if Assigned(FBtnDetails) and FBtnDetails.Visible then
+    Inc(N);
+  if Assigned(FBtnQuickView) and FBtnQuickView.Visible then
+    Inc(N);
+  { 28 і ліве поле 2. Запас 6 лишає три кнопки на колишніх 96. }
+  if N = 0 then
+    W := 0
+  else
+    W := N * 30 + 6;
+  OldW := Box.Width;
+  if (not Assigned(FBtnBranch) or (FBtnBranch.Visible = ShowBranch)) and
+     (Abs(OldW - W) <= 0.5) then
+    Exit;
+  Box.BeginUpdate;
+  try
+    if Assigned(FBtnBranch) then
+      FBtnBranch.Visible := ShowBranch;
+    Box.Width := W;
+  finally
+    Box.EndUpdate;
+  end;
+  if (Abs(OldW - W) > 0.5) and Assigned(FOnStatusChrome) then
+    FOnStatusChrome(Self);
 end;
 
 procedure TFilePanel.LockChromeOrder;
@@ -2516,6 +2721,24 @@ end;
 
 procedure TFilePanel.NetSessionChanged(Sender: TObject);
 begin
+  if FDestroying or not IsVibeNetworkPath(GetCurrentPathImpl) then
+    Exit;
+  { Кожен вузол і кожен рядок WNet інакше перебудовує список на UI. }
+  if not Assigned(FNetListTimer) then
+  begin
+    PublishNetworkList;
+    Exit;
+  end;
+  if FNetListTimer.Enabled then
+    Exit;
+  FNetListTimer.Interval := 120;
+  FNetListTimer.Enabled := True;
+end;
+
+procedure TFilePanel.NetListTick(Sender: TObject);
+begin
+  if Assigned(FNetListTimer) then
+    FNetListTimer.Enabled := False;
   if FDestroying or not IsVibeNetworkPath(GetCurrentPathImpl) then
     Exit;
   PublishNetworkList;
@@ -3079,6 +3302,7 @@ function TFilePanel.HomeFolderBitmap(const APath: string): FMX.Graphics.TBitmap;
 var
   Entry: TFileEntry;
   Name: string;
+  Stock: FMX.Graphics.TBitmap;
 begin
   Result := nil;
   if IsRecycleBinPath(APath) then
@@ -3088,12 +3312,18 @@ begin
       Exit;
     FreeAndNil(Result);
   end;
-  if IsVibeNetworkRoot(APath) or SameText(APath, NetworkFolderPath) then
+  if IsVibeNetworkRoot(APath) or IsVibeNetworkPath(APath) or
+     SameText(APath, NetworkFolderPath) then
   begin
-    GetFileIconBitmap(NetworkFolderPath, True, Result);
+    Stock := CachedStockIcon(SIID_MYNETWORK);
+    if Assigned(Stock) and (Stock.Width > 0) then
+    begin
+      Result := FMX.Graphics.TBitmap.Create;
+      Result.Assign(Stock);
+    end;
     Exit;
   end;
-  if IsRemotePath(APath) or IsUncPath(APath) then
+  if IsRemotePath(APath) or IsUncPath(APath) or UiSkipNetworkTouch(APath) then
   begin
     if IsDriveRoot(APath) then
       GetNetworkDriveIconBitmap(Result, NetworkDriveConnected(APath))
@@ -3783,6 +4013,9 @@ var
 begin
   if (APath = '') or IsThisPCPath(APath) then
     Exit(True);
+  { UNC и вкладка «Сеть» в списке мест не лежат. Пропажа сети их не уводит. }
+  if IsUncPath(APath) or IsVibeNetworkPath(APath) then
+    Exit(True);
   { Для shell-путей ExtractFileDrive ошибочно видит букву S. }
   if IsVirtualShellPath(APath) or IsPortableDevicePath(APath) then
   begin
@@ -4205,6 +4438,7 @@ begin
     FHeaderPaint.Repaint;
   FThumbKey := '';
   OrderVisibleThumbs;
+  OrderVisibleFolderSizes;
 end;
 
 procedure TFilePanel.HeaderPaint(Sender: TObject; Canvas: TCanvas);
@@ -4346,11 +4580,6 @@ begin
   CancelPathEdit;
   if Assigned(FOnActivate) then
     FOnActivate(Self);
-  if Button = TMouseButton.mbRight then
-  begin
-    ShowMouseModeMenu;
-    Exit;
-  end;
   if Button <> TMouseButton.mbLeft then
     Exit;
   var NameL, NameR, TypeL, TypeR, SizeL, SizeR, DateL, DateR, Off, ListW, LX: Single;
@@ -4407,7 +4636,40 @@ var
   Entries: uFileModel.TFileEntryList;
   SelectedIndicesRef: TList<Integer>;
   RealIdx: Integer;
+  TotalText, SelText: string;
+  UseRoot: Boolean;
+
+  function RootSizeText: string;
+  var
+    Path: string;
+    Bytes: Int64;
+    Status: TFolderSizeStatus;
+  begin
+    Result := '';
+    UseRoot := False;
+    if not FShowFolderSizes or not Assigned(GlobalFolderSizes) or
+       IsSearchView or IsBranchView or IsRecycleBinPath(GetCurrentPathImpl) then
+      Exit;
+    Path := GetCurrentPathImpl;
+    if (Path = '') or IsRemotePath(Path) or IsPortableDevicePath(Path) then
+      Exit;
+    UseRoot := True;
+    GlobalFolderSizes.Query(Path, 0, Bytes, Status);
+    if Status = fssReady then
+      Result := FormatFileSize(Bytes)
+    else if Status = fssPartial then
+      Result := FolderSizePartialMark
+    else if Status = fssError then
+    begin
+      UseRoot := False;
+      Result := '';
+    end
+    else
+      Result := FolderSizePendingMark;
+  end;
+
 begin
+  SyncStatusButtons;
   if Assigned(FDriveBar) and Assigned(FNet) then
     FDriveBar.SetNetworkLine(FNet.TileLine);
   if IsVibeNetworkPath(GetCurrentPathImpl) and Assigned(FNet) and Assigned(FStatusText) then
@@ -4477,10 +4739,12 @@ begin
   Entries := GetCurrentEntries;
   if not Assigned(Entries) then Exit;
 
-  // 1. Считаем общие показатели для всей папки
+  // 1. Считаем общие показатели для всей папки.
+  //    Полный объём текущей папки — один обход, не сумма каждой вложенной.
   FileCount := 0;
   FolderCount := 0;
   TotalSize := 0;
+  TotalText := RootSizeText;
 
   for var Entry in Entries do
   begin
@@ -4488,14 +4752,20 @@ begin
       Inc(FolderCount)
     else
       Inc(FileCount);
-    TotalSize := TotalSize + EntryAccountedSize(Entry);
+    if not UseRoot then
+      TotalSize := TotalSize + EntryAccountedSize(Entry);
   end;
+  if not UseRoot then
+    TotalText := FormatFileSize(TotalSize);
 
   if IsRecycleBinPath(GetCurrentPathImpl) then
   begin
     var BinItems, BinBytes: Int64;
     if QueryRecycleBin(BinItems, BinBytes) then
+    begin
       TotalSize := BinBytes;
+      TotalText := FormatFileSize(TotalSize);
+    end;
   end;
 
   // 2. Считаем выделенные элементы
@@ -4532,32 +4802,33 @@ begin
   // 3. Выводим результат
   if Assigned(FStatusText) then
   begin
+    SelText := FormatFileSize(SelTotalSize);
     // Если реально выделен хотя бы 1 файл или 1 папка
     if (SelFileCount + SelFolderCount) > 0 then
     begin
       if IsSearchView then
         FStatusText.Text := Lf('panel.status.search.sel',
-          [FormatFileSize(SelTotalSize), FormatFileSize(TotalSize),
+          [SelText, TotalText,
            SelFileCount + SelFolderCount, FileCount + FolderCount])
       else if IsBranchView then
         FStatusText.Text := Lf('panel.status.branch.sel',
-          [FormatFileSize(SelTotalSize), FormatFileSize(TotalSize),
+          [SelText, TotalText,
            SelFileCount, FileCount])
       else
         FStatusText.Text := Lf('panel.status.sel',
-          [FormatFileSize(SelTotalSize), FormatFileSize(TotalSize),
+          [SelText, TotalText,
            SelFileCount, FileCount,
            SelFolderCount, FolderCount]);
     end
     else if IsSearchView then
       FStatusText.Text := Lf('panel.status.search',
-        [FormatFileSize(TotalSize), FileCount + FolderCount])
+        [TotalText, FileCount + FolderCount])
     else if IsBranchView then
       FStatusText.Text := Lf('panel.status.branch',
-        [FormatFileSize(TotalSize), FileCount])
+        [TotalText, FileCount])
     else
       FStatusText.Text := Lf('panel.status.plain',
-        [FormatFileSize(TotalSize), FileCount, FolderCount]);
+        [TotalText, FileCount, FolderCount]);
   end;
 end;
 
@@ -4590,10 +4861,13 @@ begin
     RestoreScrollPosition
   else
     KeepFocusVisible;
+  FThumbFromWheel := False;
   FThumbDirty := True;
   FThumbMoveTick := TThread.GetTickCount64;
   if Assigned(FThumbTimer) and not FDestroying then
     FThumbTimer.Enabled := True;
+  if FShowFolderSizes and Assigned(GlobalFolderSizes) and not FDestroying then
+    OrderVisibleFolderSizes;
   for var Tab in FTabs do
   begin
     if Tab.ScrollBox = Sender then
@@ -4620,9 +4894,24 @@ begin
     Inc(FLockGen);
   end;
   FScrollTick := GetTickCount;
+  { Вибіг коліщатка замовляє видимі одразу. Смуга і стрибок чекають, поки вид осяде. }
+  FThumbFromWheel := FWheelApplying;
   FThumbDirty := True;
   FThumbMoveTick := TThread.GetTickCount64;
-  if IsRemotePath(GetCurrentPathImpl) and
+  if Assigned(GlobalThumbCache) and not GlobalThumbCache.ShuttingDown then
+    GlobalThumbCache.CancelWarm;
+  if FShowFolderSizes and Assigned(GlobalFolderSizes) and not FDestroying and
+     (FApplyingList = 0) then
+  begin
+    GlobalFolderSizes.CancelWarm(Self);
+    OrderVisibleFolderSizes;
+  end;
+  if FWarmFull then
+  begin
+    FWarmFull := False;
+    FWarmDone := False;
+  end;
+  if (not FThumbFromWheel) and IsRemotePath(GetCurrentPathImpl) and
      (FThumbKey <> '') and (FThumbKey <> cThumbKeyIdle) and
      Assigned(GlobalThumbCache) and GlobalThumbCache.WorkersEnabled and
      not GlobalThumbCache.ShuttingDown then
@@ -4694,12 +4983,11 @@ end;
 
 function TFilePanel.IsManualSizeRow(const AEntry: TFileEntry): Boolean;
 begin
-  { Пока идёт ручной запрос — «…» у этой строки. Дальше локальный размер
+  { Пока идёт ручной запрос — «…» у этих строк. Дальше локальный размер
     при включённом показе живёт как обычный. Сеть и выключенный показ
-    оставляют число только у строки, по которой жали Alt+Enter. }
-  Result := (FManualSizePath <> '') and AEntry.IsDirectory and
-    SameText(ExcludeTrailingPathDelimiter(AEntry.FullPath),
-      ExcludeTrailingPathDelimiter(FManualSizePath)) and
+    оставляют число у папок, которые посчитал Alt+Enter. }
+  Result := AEntry.IsDirectory and Assigned(FManualPaths) and
+    (FManualPaths.IndexOf(ExcludeTrailingPathDelimiter(AEntry.FullPath)) >= 0) and
     (FManualAwait or (not FShowFolderSizes) or IsRemotePath(AEntry.FullPath));
 end;
 
@@ -4736,16 +5024,16 @@ var
   HasSum: Boolean;
 begin
   Result := '';
-  if (FManualSizePath = '') or not Assigned(GlobalFolderSizes) then
+  if not Assigned(FManualPaths) or (FManualPaths.Count = 0) or
+     not Assigned(GlobalFolderSizes) then
     Exit;
   if FManualAwait then
     Exit(L('panel.size.counting') + FolderSizePendingMark);
-  GlobalFolderSizes.Peek(FManualSizePath, False, Status, Bytes, HasSum);
-  if Status = fssNone then
-    Exit;
   if not GetFocusedEntry(Entry) or
-     not SameText(ExcludeTrailingPathDelimiter(Entry.FullPath),
-       ExcludeTrailingPathDelimiter(FManualSizePath)) then
+     (FManualPaths.IndexOf(ExcludeTrailingPathDelimiter(Entry.FullPath)) < 0) then
+    Exit;
+  GlobalFolderSizes.Peek(Entry.FullPath, False, Status, Bytes, HasSum);
+  if Status = fssNone then
     Exit;
   case Status of
     fssReady:
@@ -4762,26 +5050,35 @@ end;
 
 procedure TFilePanel.PollManualSize;
 var
+  I: Integer;
   Status: TFolderSizeStatus;
   Bytes: Int64;
   HasSum: Boolean;
+  Pending: Boolean;
+  Sig, Path: string;
 begin
-  if (FManualSizePath = '') or not Assigned(GlobalFolderSizes) then
+  if not Assigned(FManualPaths) or (FManualPaths.Count = 0) or
+     not Assigned(GlobalFolderSizes) then
     Exit;
-  GlobalFolderSizes.Peek(FManualSizePath, True, Status, Bytes, HasSum);
-  if Status = FManualPolled then
-    Exit;
-  if Status = fssNone then
+  Pending := False;
+  Sig := '';
+  for I := FManualPaths.Count - 1 downto 0 do
   begin
-    FManualSizePath := '';
-    FManualAwait := False;
-    FManualPolled := fssNone;
-  end
-  else
-  begin
-    FManualPolled := Status;
-    FManualAwait := Status = fssPending;
+    Path := FManualPaths[I];
+    GlobalFolderSizes.Peek(Path, True, Status, Bytes, HasSum);
+    if Status = fssNone then
+    begin
+      FManualPaths.Delete(I);
+      Continue;
+    end;
+    if Status = fssPending then
+      Pending := True;
+    Sig := Sig + #1 + Path + IntToStr(Ord(Status)) + IntToStr(Bytes);
   end;
+  if Sig = FManualSig then
+    Exit;
+  FManualSig := Sig;
+  FManualAwait := Pending;
   InvalidateView;
   UpdateStatusText;
 end;
@@ -4791,6 +5088,13 @@ var
   Entry: TFileEntry;
   Arc, Inner: string;
   Status: TFolderSizeStatus;
+  Entries: uFileModel.TFileEntryList;
+  Paths: TStringList;
+  Mods: TList<TDateTime>;
+  I, Actual: Integer;
+  One, Primary: string;
+  Bytes: Int64;
+  HasSum: Boolean;
 
   function BareUncRoot(const APath: string): Boolean;
   var
@@ -4803,24 +5107,83 @@ var
     Result := Pos('\', S) = 0;
   end;
 
+  function SizeTarget(const E: TFileEntry): Boolean;
+  begin
+    Result := False;
+    if not E.IsDirectory then
+      Exit;
+    if (E.FullPath = '') or (E.FreeBytes > 0) or BareUncRoot(E.FullPath) then
+      Exit;
+    if (E.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+      Exit;
+    if IsVirtualShellPath(E.FullPath) or IsThisPCPath(E.FullPath) or
+       IsDeviceNamespacePath(E.FullPath) or IsPortableDevicePath(E.FullPath) or
+       IsVibeNetworkPath(E.FullPath) or
+       SplitArchivePath(E.FullPath, Arc, Inner) then
+      Exit;
+    Result := True;
+  end;
+
 begin
-  if FDestroying or not Assigned(GlobalFolderSizes) then
+  if FDestroying or not Assigned(GlobalFolderSizes) or not Assigned(FManualPaths) then
     Exit;
-  if not GetFocusedEntry(Entry) or not Entry.IsDirectory then
-    Exit;
-  if (Entry.FullPath = '') or (Entry.FreeBytes > 0) or BareUncRoot(Entry.FullPath) then
-    Exit;
-  if (Entry.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
-    Exit;
-  if IsVirtualShellPath(Entry.FullPath) or IsThisPCPath(Entry.FullPath) or
-     IsDeviceNamespacePath(Entry.FullPath) or IsPortableDevicePath(Entry.FullPath) or
-     IsVibeNetworkPath(Entry.FullPath) or
-     SplitArchivePath(Entry.FullPath, Arc, Inner) then
-    Exit;
-  FManualSizePath := Entry.FullPath;
-  Status := GlobalFolderSizes.RequestOne(Self, Entry.FullPath, Entry.Modified);
-  FManualPolled := Status;
-  FManualAwait := Status = fssPending;
+  if FShowFolderSizes then
+  begin
+    if not GetFocusedEntry(Entry) or not SizeTarget(Entry) then
+      Exit;
+    One := ExcludeTrailingPathDelimiter(Entry.FullPath);
+    FManualPaths.Clear;
+    FManualPaths.Add(One);
+    FManualSig := '';
+    Status := GlobalFolderSizes.RequestOne(Self, Entry.FullPath, Entry.Modified);
+    FManualAwait := Status = fssPending;
+  end
+  else
+  begin
+    Entries := GetCurrentEntries;
+    if not Assigned(Entries) then
+      Exit;
+    Primary := '';
+    if GetFocusedEntry(Entry) and SizeTarget(Entry) then
+      Primary := ExcludeTrailingPathDelimiter(Entry.FullPath);
+    Paths := TStringList.Create;
+    Paths.CaseSensitive := False;
+    Paths.Duplicates := dupIgnore;
+    Mods := TList<TDateTime>.Create;
+    try
+      for I := 0 to VisualCount - 1 do
+      begin
+        if not VisualToActual(I, Actual) then
+          Continue;
+        if (Actual < 0) or (Actual >= Entries.Count) then
+          Continue;
+        Entry := Entries[Actual];
+        if not SizeTarget(Entry) then
+          Continue;
+        One := ExcludeTrailingPathDelimiter(Entry.FullPath);
+        if Paths.IndexOf(One) >= 0 then
+          Continue;
+        Paths.Add(One);
+        Mods.Add(Entry.Modified);
+      end;
+      if Paths.Count = 0 then
+        Exit;
+      FManualPaths.Clear;
+      FManualPaths.AddStrings(Paths);
+      FManualSig := '';
+      GlobalFolderSizes.RequestManualSet(Self, Paths.ToStringArray, Mods.ToArray, Primary);
+    finally
+      Paths.Free;
+      Mods.Free;
+    end;
+    FManualAwait := False;
+    for I := 0 to FManualPaths.Count - 1 do
+    begin
+      GlobalFolderSizes.Peek(FManualPaths[I], True, Status, Bytes, HasSum);
+      if Status = fssPending then
+        FManualAwait := True;
+    end;
+  end;
   if Assigned(FThumbTimer) then
     FThumbTimer.Enabled := True;
   InvalidateView;
@@ -4870,45 +5233,271 @@ begin
     GlobalFolderSizes.NotePanelRoot(Self, '')
   else
     GlobalFolderSizes.NotePanelRoot(Self, P);
+  { Повний обсяг у статусі — один обхід поточної папки, як запит її розміру
+    з батьківської. Не сума кожної вкладеної. }
+  if not IsSearchView and not IsBranchView and not IsRemotePath(P) and
+     not UiSkipNetworkTouch(P) and
+     not IsRecycleBinPath(P) and not IsVibeNetworkPath(P) and
+     not IsVirtualShellPath(P) and not IsThisPCPath(P) and
+     not IsDeviceNamespacePath(P) and not IsPortableDevicePath(P) and
+     not SplitArchivePath(P, Arc, Inner) then
+  begin
+    GlobalFolderSizes.RequestHere(Self, P);
+    if Assigned(FThumbTimer) then
+      FThumbTimer.Enabled := True;
+  end;
+end;
+
+function TFilePanel.FolderSizeCandidate(const AEntry: TFileEntry): Boolean;
+var
+  Arc, Inner: string;
+begin
+  Result := AEntry.IsDirectory and (AEntry.FreeBytes <= 0) and (AEntry.FullPath <> '') and
+    ((AEntry.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0) and
+    not IsVirtualShellPath(AEntry.FullPath) and not IsThisPCPath(AEntry.FullPath) and
+    not IsDeviceNamespacePath(AEntry.FullPath) and
+    not IsPortableDevicePath(AEntry.FullPath) and
+    not IsRemotePath(AEntry.FullPath) and
+    not SplitArchivePath(AEntry.FullPath, Arc, Inner);
+end;
+
+function TFilePanel.FolderSizeOrderRange(out AStart, AEnd: Integer): Boolean;
+var
+  SB: TVertScrollBox;
+  Cols, TS, Total: Integer;
+  TileH, SlotW, PadX, VPos, ViewH, RH: Single;
+begin
+  AStart := 0;
+  AEnd := -1;
+  Result := False;
+  if FDestroying then
+    Exit;
+  SB := CurrentScrollBox;
+  if SB = nil then
+    Exit;
+  Total := VisualCount;
+  Result := True;
+  if Total <= 0 then
+    Exit;
+  VPos := SB.ViewportPosition.Y;
+  ViewH := SB.Height;
+  if ViewMode = vmDetails then
+  begin
+    RH := RowHeight;
+    if RH <= 0 then
+    begin
+      Result := False;
+      Exit;
+    end;
+    { Как прев’ю: видимі рядки і ще два знизу. }
+    AStart := Max(0, Floor(VPos / RH));
+    AEnd := Min(Total - 1, Ceil((VPos + ViewH) / RH) + 2);
+  end
+  else
+  begin
+    GetTileLayout(Max(1, SB.Width - SCROLLBAR_RESERVE), Cols, TS, TileH, SlotW, PadX);
+    if (Cols <= 0) or (TileH <= 0) or (TS <= 0) or (SlotW <= 0) or (PadX < -1) then
+    begin
+      Result := False;
+      Exit;
+    end;
+    AStart := Max(0, Floor(VPos / TileH) * Cols);
+    AEnd := Min(Total - 1, Ceil((VPos + ViewH) / TileH) * Cols + Cols * 2);
+  end;
+  if AEnd < AStart then
+    AEnd := -1;
+end;
+
+procedure TFilePanel.OrderVisibleFolderSizes;
+var
+  Paths: TList<string>;
+  Modified: TList<TDateTime>;
+  Entries: uFileModel.TFileEntryList;
+  Entry: TFileEntry;
+  StartIdx, EndIdx, I, Actual: Integer;
+  Key, Folder: string;
+begin
+  if FDestroying or not FShowFolderSizes or not Assigned(GlobalFolderSizes) then
+    Exit;
+  if not FolderSizeOrderRange(StartIdx, EndIdx) then
+    Exit;
+  Folder := ExcludeTrailingPathDelimiter(GetCurrentPathImpl);
+  if not SameText(Folder, FSizeWarmPath) then
+  begin
+    FSizeWarmPath := Folder;
+    FSizeWarmDone := False;
+  end;
+  Key := Folder + #1 + IntToStr(Ord(ViewMode)) + #1 + IntToStr(StartIdx) + #1 +
+    IntToStr(EndIdx);
+  Entries := GetCurrentEntries;
+  if Assigned(Entries) and (EndIdx >= StartIdx) then
+    for I := StartIdx to EndIdx do
+    begin
+      if not VisualToActual(I, Actual) then
+        Continue;
+      Key := Key + #1 + Entries[Actual].FullPath;
+    end;
+  if Key = FSizeKey then
+    Exit;
+  FSizeKey := Key;
+  Paths := TList<string>.Create;
+  Modified := TList<TDateTime>.Create;
+  try
+    if Assigned(Entries) and (EndIdx >= StartIdx) then
+      for I := StartIdx to EndIdx do
+      begin
+        if not VisualToActual(I, Actual) then
+          Continue;
+        Entry := Entries[Actual];
+        if not FolderSizeCandidate(Entry) then
+          Continue;
+        Paths.Add(Entry.FullPath);
+        Modified.Add(Entry.Modified);
+      end;
+    GlobalFolderSizes.RequestFolders(Self, Paths.ToArray, Modified.ToArray);
+  finally
+    Paths.Free;
+    Modified.Free;
+  end;
+  if Assigned(FThumbTimer) then
+    FThumbTimer.Enabled := True;
+end;
+
+procedure TFilePanel.OrderIdleFolderSizes(out AHold: Boolean);
+const
+  IdleMs = 400;
+  MaxN = 100;
+  NearRows = 4;
+var
+  Paths: TList<string>;
+  Modified: TList<TDateTime>;
+  Entries: uFileModel.TFileEntryList;
+  Entry: TFileEntry;
+  SB: TVertScrollBox;
+  Cols, TS, Total, StartIdx, EndIdx, VisRow0, VisRow1, LastRow, Added, D, Row: Integer;
+  TileH, SlotW, PadX: Single;
+  NowTick: UInt64;
+
+  procedure AddRow(ARow: Integer);
+  var
+    Base, C, Vis, Actual: Integer;
+  begin
+    if (ARow < 0) or (ARow > LastRow) or (Added >= MaxN) then
+      Exit;
+    Base := ARow * Cols;
+    for C := 0 to Cols - 1 do
+    begin
+      if Added >= MaxN then
+        Exit;
+      Vis := Base + C;
+      if Vis >= Total then
+        Exit;
+      if (EndIdx >= StartIdx) and (Vis >= StartIdx) and (Vis <= EndIdx) then
+        Continue;
+      if not VisualToActual(Vis, Actual) then
+        Continue;
+      Entry := Entries[Actual];
+      if not FolderSizeCandidate(Entry) then
+        Continue;
+      if not GlobalFolderSizes.NeedsWalk(Entry.FullPath, Entry.Modified) then
+        Continue;
+      Paths.Add(Entry.FullPath);
+      Modified.Add(Entry.Modified);
+      Inc(Added);
+    end;
+  end;
+
+begin
+  AHold := False;
+  if FDestroying or not FShowFolderSizes or not Assigned(GlobalFolderSizes) then
+    Exit;
+  if IsRemotePath(GetCurrentPathImpl) then
+    Exit;
+  if FSizeWarmDone then
+    Exit;
+  AHold := True;
+  if FSizeKey = '' then
+  begin
+    OrderVisibleFolderSizes;
+    if FSizeKey = '' then
+      Exit;
+  end;
+  NowTick := TThread.GetTickCount64;
+  if (FThumbMoveTick <> 0) and (NowTick - FThumbMoveTick < IdleMs) then
+    Exit;
+  if not GlobalFolderSizes.IdleForWarm then
+    Exit;
+  if not FolderSizeOrderRange(StartIdx, EndIdx) then
+    Exit;
+  SB := CurrentScrollBox;
+  Entries := GetCurrentEntries;
+  Total := VisualCount;
+  if (SB = nil) or not Assigned(Entries) or (Total <= 0) or (EndIdx < StartIdx) then
+  begin
+    FSizeWarmDone := True;
+    AHold := False;
+    Exit;
+  end;
+  if ViewMode = vmDetails then
+  begin
+    if RowHeight <= 0 then
+      Exit;
+    Cols := 1;
+  end
+  else
+  begin
+    GetTileLayout(Max(1, SB.Width - SCROLLBAR_RESERVE), Cols, TS, TileH, SlotW, PadX);
+    if (Cols <= 0) or (TileH <= 0) or (TS <= 0) or (SlotW <= 0) or (PadX < -1) then
+      Exit;
+  end;
+  VisRow0 := StartIdx div Cols;
+  VisRow1 := EndIdx div Cols;
+  LastRow := (Total - 1) div Cols;
+
+  Paths := TList<string>.Create;
+  Modified := TList<TDateTime>.Create;
+  try
+    Added := 0;
+    for D := 1 to NearRows do
+      AddRow(VisRow1 + D);
+    for D := 1 to NearRows do
+      AddRow(VisRow0 - D);
+    Row := VisRow1 + NearRows + 1;
+    while (Row <= LastRow) and (Added < MaxN) do
+    begin
+      AddRow(Row);
+      Inc(Row);
+    end;
+    Row := VisRow0 - NearRows - 1;
+    while (Row >= 0) and (Added < MaxN) do
+    begin
+      AddRow(Row);
+      Dec(Row);
+    end;
+    if Added = 0 then
+    begin
+      FSizeWarmDone := True;
+      AHold := False;
+      Exit;
+    end;
+    GlobalFolderSizes.WarmFolders(Self, Paths.ToArray, Modified.ToArray);
+  finally
+    Paths.Free;
+    Modified.Free;
+  end;
 end;
 
 procedure TFilePanel.QueueFolderSizes(AList: uFileModel.TFileEntryList);
-var
-  Paths: TArray<string>;
-  Modified: TArray<TDateTime>;
-  I, N: Integer;
-  E: TFileEntry;
-  Arc, Inner: string;
 begin
   if FDestroying or not FShowFolderSizes or not Assigned(GlobalFolderSizes) or
      not Assigned(AList) or (AList.Count = 0) then
     Exit;
-  N := 0;
-  SetLength(Paths, AList.Count);
-  SetLength(Modified, AList.Count);
-  for I := 0 to AList.Count - 1 do
-  begin
-    E := AList[I];
-    if not E.IsDirectory or (E.FreeBytes > 0) or (E.FullPath = '') then
-      Continue;
-    if (E.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
-      Continue;
-    if IsVirtualShellPath(E.FullPath) or IsThisPCPath(E.FullPath) or
-       IsDeviceNamespacePath(E.FullPath) or IsPortableDevicePath(E.FullPath) or
-       IsRemotePath(E.FullPath) or
-       SplitArchivePath(E.FullPath, Arc, Inner) then
-      Continue;
-    Paths[N] := E.FullPath;
-    Modified[N] := E.Modified;
-    Inc(N);
-  end;
-  if N = 0 then
-    Exit;
-  SetLength(Paths, N);
-  SetLength(Modified, N);
-  GlobalFolderSizes.RequestFolders(Self, Paths, Modified);
-  if Assigned(FThumbTimer) then
-    FThumbTimer.Enabled := True;
+  { Новий список: видимі знову перші, навіть якщо індекси кадру збіглися.
+    Прогрів попередньої папки в чергу нової не тягнемо. }
+  FSizeKey := '';
+  FSizeWarmDone := False;
+  GlobalFolderSizes.CancelWarm(Self);
+  OrderVisibleFolderSizes;
 end;
 
 procedure TFilePanel.ArmFolderSizes;
@@ -5455,12 +6044,215 @@ begin
   FPathEdit.ApplyTheme(FColors);
 end;
 
+constructor TCrumbSkipPopup.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  Placement := TPlacement.Absolute;
+  ClipChildren := False;
+  BorderWidth := 0;
+  AniDuration := 0;
+  ShowHint := False;
+  Hint := '';
+  FBodyW := 180;
+
+  FHost := TRectangle.Create(Self);
+  FHost.Parent := Self;
+  FHost.Align := TAlignLayout.Client;
+  FHost.Margins.Rect := TRectF.Create(CrumbMenuShadowL, CrumbMenuShadowT,
+    CrumbMenuShadowR, CrumbMenuShadowB);
+  FHost.XRadius := 8;
+  FHost.YRadius := 8;
+  FHost.Stroke.Kind := TBrushKind.Solid;
+  FHost.Stroke.Thickness := 1;
+  FHost.Fill.Kind := TBrushKind.Solid;
+  FHost.Padding.Rect := TRectF.Create(6, 6, 6, 6);
+  FHost.HitTest := True;
+  FHost.ShowHint := False;
+  FHost.Hint := '';
+
+  FShadow := TShadowEffect.Create(FHost);
+  FShadow.Parent := FHost;
+  ApplyFluentShadow(FShadow, False);
+
+  FList := TLayout.Create(Self);
+  FList.Parent := FHost;
+  FList.Align := TAlignLayout.Top;
+  FList.Height := 0;
+  FList.HitTest := False;
+  FList.ShowHint := False;
+
+  FLayout := TTextLayoutManager.DefaultTextLayout.Create;
+  FLayout.Font.Family := FluentFontFamily;
+  FLayout.Font.Size := 13;
+  FLayout.WordWrap := False;
+  SyncSize;
+end;
+
+destructor TCrumbSkipPopup.Destroy;
+begin
+  FPanel := nil;
+  FreeAndNil(FLayout);
+  inherited;
+end;
+
+procedure TCrumbSkipPopup.SyncSize;
+begin
+  Width := FBodyW + CrumbMenuShadowL + CrumbMenuShadowR;
+  Height := FList.Height + 12 + CrumbMenuShadowT + CrumbMenuShadowB;
+end;
+
+procedure TCrumbSkipPopup.ClearItems;
+begin
+  while FList.ControlsCount > 0 do
+    FList.Controls[0].Free;
+  FList.Height := 0;
+  FBodyW := 180;
+  SyncSize;
+end;
+
+procedure TCrumbSkipPopup.AddFolder(const ACaption, APath: string);
+var
+  Row: TRectangle;
+  Cap: TText;
+  Need: Single;
+begin
+  FLayout.BeginUpdate;
+  try
+    FLayout.MaxSize := TPointF.Create(4000, 40);
+    FLayout.Text := ACaption;
+  finally
+    FLayout.EndUpdate;
+  end;
+  Need := Ceil(FLayout.TextWidth) + 36;
+  if Need > FBodyW then
+    FBodyW := Need;
+  if FBodyW > 420 then
+    FBodyW := 420;
+
+  Row := TRectangle.Create(Self);
+  Row.Parent := FList;
+  Row.Align := TAlignLayout.Top;
+  Row.Height := 32;
+  Row.XRadius := 6;
+  Row.YRadius := 6;
+  Row.Stroke.Kind := TBrushKind.None;
+  Row.Fill.Kind := TBrushKind.Solid;
+  Row.Fill.Color := TAlphaColors.Null;
+  Row.HitTest := True;
+  Row.ShowHint := False;
+  Row.Hint := '';
+  Row.Cursor := crHandPoint;
+  Row.TagString := APath;
+  Row.OnMouseEnter := ItemEnter;
+  Row.OnMouseLeave := ItemLeave;
+  Row.OnClick := ItemClick;
+
+  Cap := TText.Create(Row);
+  Cap.Parent := Row;
+  Cap.Align := TAlignLayout.Client;
+  Cap.Margins.Rect := TRectF.Create(10, 0, 8, 0);
+  Cap.HitTest := False;
+  Cap.ShowHint := False;
+  Cap.Hint := '';
+  Cap.Text := ACaption;
+  ApplyFluentText(Cap, 13, False);
+  Cap.TextSettings.HorzAlign := TTextAlign.Leading;
+  Cap.TextSettings.VertAlign := TTextAlign.Center;
+  Cap.TextSettings.Trimming := TTextTrimming.Character;
+  Cap.TextSettings.WordWrap := False;
+  Cap.TextSettings.FontColor := FColors.TextColor;
+
+  FList.Height := FList.Height + 32;
+  SyncSize;
+end;
+
+procedure TCrumbSkipPopup.ApplyTheme(const AColors: TThemeColors);
+var
+  I, J: Integer;
+  Row: TRectangle;
+begin
+  FColors := AColors;
+  if Assigned(FHost) then
+  begin
+    FHost.Fill.Color := AColors.CardBackground;
+    FHost.Stroke.Color := AColors.CardStroke;
+  end;
+  ApplyFluentShadow(FShadow, AColors.IsDark);
+  if not Assigned(FList) then
+    Exit;
+  for I := 0 to FList.ControlsCount - 1 do
+  begin
+    if not (FList.Controls[I] is TRectangle) then
+      Continue;
+    Row := TRectangle(FList.Controls[I]);
+    Row.Fill.Color := TAlphaColors.Null;
+    for J := 0 to Row.ControlsCount - 1 do
+      if Row.Controls[J] is TText then
+        TText(Row.Controls[J]).TextSettings.FontColor := AColors.TextColor;
+  end;
+end;
+
+procedure TCrumbSkipPopup.ItemEnter(Sender: TObject);
+begin
+  if Sender is TRectangle then
+    TRectangle(Sender).Fill.Color := FColors.ItemHover;
+end;
+
+procedure TCrumbSkipPopup.ItemLeave(Sender: TObject);
+begin
+  if Sender is TRectangle then
+    TRectangle(Sender).Fill.Color := TAlphaColors.Null;
+end;
+
+procedure TCrumbSkipPopup.ItemClick(Sender: TObject);
+var
+  Path: string;
+  Panel: TFilePanel;
+begin
+  Path := '';
+  Panel := FPanel;
+  if Sender is TRectangle then
+    Path := TRectangle(Sender).TagString;
+  IsOpen := False;
+  TThread.ForceQueue(nil,
+    procedure
+    begin
+      if (Panel = nil) or Panel.FDestroying or (Path = '') then
+        Exit;
+      if IsBrowsablePath(Path) then
+        Panel.Navigate(Path);
+    end);
+end;
+
+procedure TCrumbSkipPopup.PopupAt(const AScreen: TPointF);
+begin
+  PlacementTarget := nil;
+  Placement := TPlacement.Absolute;
+  PlacementRectangle.Rect := TRectF.Create(AScreen.X, AScreen.Y, AScreen.X, AScreen.Y);
+  HorizontalOffset := 0;
+  VerticalOffset := 0;
+  IsOpen := True;
+end;
+
+function TCrumbSkipPopup.ContainsScreen(const AScreen: TPointF): Boolean;
+var
+  Form: TCommonCustomForm;
+  P: TPointF;
+begin
+  Result := False;
+  if (not IsOpen) or not (PopupForm is TCommonCustomForm) then
+    Exit;
+  Form := TCommonCustomForm(PopupForm);
+  P := Form.ScreenToClient(AScreen);
+  Result := (P.X >= 0) and (P.Y >= 0) and (P.X < Form.Width) and (P.Y < Form.Height);
+end;
+
 procedure TFilePanel.RebuildBreadcrumbs;
 var
-  Full, Drive, Rest, Name, Acc: string;
-  Slash, I: Integer;
-  Names: TStringList;
-  X: Single;
+  Full, Drive, Rest, Name, Acc, Key: string;
+  Slash, I, Tail, K: Integer;
+  Names, Paths: TStringList;
+  X, Avail: Single;
   Layout: TTextLayout;
 
   function Measure(const S: string): Single;
@@ -5476,164 +6268,291 @@ var
     Result := Ceil(Layout.TextWidth) + 4;
   end;
 
-  function AddChip(const AText, APath: string; AIndex: Integer): TRectangle;
+  function SepW: Single;
+  begin
+    Result := Measure('>') + 2;
+  end;
+
+  function CrumbW(const S: string): Single;
+  begin
+    Result := Measure(S) + 10;
+  end;
+
+  function ChainW(AFrom, ATo: Integer; AEllipsis: Boolean): Single;
   var
+    J: Integer;
+  begin
+    Result := 4 + CrumbW(Names[0]);
+    if AEllipsis then
+      Result := Result + SepW + CrumbW(CrumbEllipsisChar);
+    for J := AFrom to ATo do
+      Result := Result + SepW + CrumbW(Names[J]);
+    Result := Result + 8;
+  end;
+
+  procedure AddChip(const AText, APath: string; AIndex: Integer);
+  var
+    Chip: TRectangle;
     Lbl: TText;
     W, H: Single;
+    Sep: Boolean;
   begin
-    if AIndex < 0 then
+    Sep := AIndex = CrumbSepTag;
+    if Sep then
       W := Measure(AText) + 2
     else
       W := Measure(AText) + 8;
     H := Max(FCrumbsHost.Height, 22);
-    Result := TRectangle.Create(FCrumbsHost);
-    Result.Parent := FCrumbsHost;
-    Result.Align := TAlignLayout.None;
-    Result.SetBounds(X, 0, W, H);
-    Result.Stroke.Kind := TBrushKind.None;
-    Result.Fill.Kind := TBrushKind.Solid;
-    Result.Fill.Color := TAlphaColors.Null;
-    Result.XRadius := 4;
-    Result.YRadius := 4;
-    Result.Tag := AIndex;
-    Result.TagString := APath;
+    Chip := TRectangle.Create(FCrumbsHost);
+    Chip.Parent := FCrumbsHost;
+    Chip.Align := TAlignLayout.None;
+    Chip.SetBounds(X, 0, W, H);
+    Chip.Stroke.Kind := TBrushKind.None;
+    Chip.Fill.Kind := TBrushKind.Solid;
+    Chip.Fill.Color := TAlphaColors.Null;
+    Chip.XRadius := 4;
+    Chip.YRadius := 4;
+    Chip.Tag := AIndex;
+    Chip.TagString := APath;
+    Chip.ShowHint := False;
+    Chip.Hint := '';
     { HitTest выключен: FMX бьёт детей в обратном порядке. Клик и hover — по X. }
-    Result.HitTest := False;
+    Chip.HitTest := False;
 
-    Lbl := TText.Create(Result);
-    Lbl.Parent := Result;
+    Lbl := TText.Create(Chip);
+    Lbl.Parent := Chip;
     Lbl.Align := TAlignLayout.Client;
     Lbl.Text := AText;
     Lbl.HitTest := False;
+    Lbl.ShowHint := False;
+    Lbl.Hint := '';
     ApplyFluentText(Lbl, 14, True);
     Lbl.TextSettings.HorzAlign := TTextAlign.Center;
     Lbl.TextSettings.VertAlign := TTextAlign.Center;
-    if AIndex >= 0 then
-    begin
-      if FActive then
-        Lbl.TextSettings.FontColor := FColors.TextColor
-      else
-        Lbl.TextSettings.FontColor := FColors.SubTextColor;
-    end
+    if Sep or not FActive then
+      Lbl.TextSettings.FontColor := FColors.SubTextColor
     else
-      Lbl.TextSettings.FontColor := FColors.SubTextColor;
-    if AIndex < 0 then
+      Lbl.TextSettings.FontColor := FColors.TextColor;
+    if Sep then
       X := X + W
     else
       X := X + W + 2;
+    if AIndex = CrumbEllipsisTag then
+      FCrumbEllipsis := Chip;
+  end;
+
+  procedure ApplyHostWidth(AClip: Boolean);
+  var
+    HostW, OldW: Single;
+  begin
+    OldW := FCrumbsHost.Width;
+    HostW := FCrumbContentW;
+    if HostW < 20 then
+      HostW := 20;
+    if AClip and Assigned(FCrumbsBox) and (FCrumbsBox.Width > 1) and
+       (HostW > FCrumbsBox.Width) then
+      HostW := FCrumbsBox.Width;
+    FCrumbsHost.Align := TAlignLayout.None;
+    FCrumbsHost.Position.Point := TPointF.Create(0, 0);
+    if Assigned(FCrumbsBox) then
+      FCrumbsHost.Height := Max(FCrumbsBox.Height, 22);
+    FCrumbsHost.Width := HostW;
+    if AClip and Assigned(FCrumbsBox) and
+       ((FCrumbsBox.ViewportPosition.X <> 0) or
+        (FCrumbsBox.ViewportPosition.Y <> 0)) then
+      FCrumbsBox.ViewportPosition := TPointF.Create(0, 0);
+    if Abs(HostW - OldW) > 0.5 then
+      CloseCrumbSkipMenu;
+  end;
+
+  procedure ClearCrumbRow;
+  begin
+    CloseCrumbSkipMenu;
+    FCrumbEllipsis := nil;
+    while FCrumbsHost.ControlsCount > 0 do
+      FCrumbsHost.Controls[0].Free;
+    FCrumbPaths.Clear;
+    if Assigned(FCrumbNames) then
+      FCrumbNames.Clear;
+    FCrumbHideFrom := -1;
+    FCrumbHideTo := -1;
+    FCrumbHoverIdx := -1;
+    FCrumbKey := '';
+    FCrumbContentW := 0;
+    if Assigned(FCrumbsBox) then
+      FCrumbsBox.Cursor := crDefault;
   end;
 
 begin
-  if not Assigned(FCrumbsHost) or not Assigned(FCrumbPaths) then
+  if FCrumbBusy or not Assigned(FCrumbsHost) or not Assigned(FCrumbPaths) or
+     not Assigned(FCrumbNames) then
     Exit;
-
-  while FCrumbsHost.ControlsCount > 0 do
-    FCrumbsHost.Controls[0].Free;
-  FCrumbPaths.Clear;
-  FCrumbHoverIdx := -1;
-  if Assigned(FCrumbsBox) then
-    FCrumbsBox.Cursor := crDefault;
-
-  Full := ExcludeTrailingPathDelimiter(GetCurrentPathImpl);
-  if Full = '' then
-    Exit;
-  if IsVibeNetworkPath(GetCurrentPathImpl) then
-    Full := NormalizeVibeNetwork(GetCurrentPathImpl);
-
-  Names := TStringList.Create;
-  Layout := TTextLayoutManager.DefaultTextLayout.Create;
-  Layout.Font.Family := FluentFontFamily;
-  Layout.Font.Size := 14;
-  Layout.Font.Style := [TFontStyle.fsBold];
+  FCrumbBusy := True;
   try
-    Drive := ExtractFileDrive(Full);
-    if IsVibeNetworkPath(Full) then
+    Full := ExcludeTrailingPathDelimiter(GetCurrentPathImpl);
+    if Full = '' then
     begin
-      FCrumbPaths.Add('network://');
-      Names.Add(L('drive.network'));
-      if not IsVibeNetworkRoot(Full) then
-      begin
-        FCrumbPaths.Add(Full);
-        Name := VibeNetworkHost(Full);
-        if Name = '' then
-          Name := Full;
-        Names.Add(Name);
-      end;
-    end
-    else if IsVirtualShellPath(Full) then
-    begin
-      Acc := Full;
-      while Acc <> '' do
-      begin
-        FCrumbPaths.Insert(0, Acc);
-        Name := DisplayNameForPath(Acc);
-        if IsRecycleBinPath(Acc) then
-          Name := L('bin.title');
-        if Name = '' then
-          Name := L('drive.device');
-        Names.Insert(0, Name);
-        if IsThisPCPath(Acc) then
-          Break;
-        Rest := ParentOfBrowsablePath(Acc);
-        if (Rest = '') or SameText(Rest, Acc) then
-          Break;
-        Acc := Rest;
-      end;
-    end
-    else if Drive = '' then
-    begin
-      FCrumbPaths.Add(Full);
-      Names.Add(Full);
-    end
-    else
-    begin
-      Acc := IncludeTrailingPathDelimiter(Drive);
-      FCrumbPaths.Add(Acc);
-      Names.Add(Drive);
+      if (FCrumbsHost.ControlsCount > 0) or (FCrumbKey <> '') then
+        ClearCrumbRow;
+      Exit;
+    end;
+    if IsVibeNetworkPath(GetCurrentPathImpl) then
+      Full := NormalizeVibeNetwork(GetCurrentPathImpl);
 
-      Rest := Full;
-      if StartsText(Acc, Rest) then
-        Delete(Rest, 1, Length(Acc))
-      else if StartsText(Drive, Rest) then
-        Delete(Rest, 1, Length(Drive));
-      if (Rest <> '') and (Rest[1] = '\') then
-        Delete(Rest, 1, 1);
-
-      while Rest <> '' do
+    Names := TStringList.Create;
+    Paths := TStringList.Create;
+    Layout := TTextLayoutManager.DefaultTextLayout.Create;
+    Layout.Font.Family := FluentFontFamily;
+    Layout.Font.Size := 14;
+    Layout.Font.Style := [TFontStyle.fsBold];
+    try
+      Drive := ExtractFileDrive(Full);
+      if IsVibeNetworkPath(Full) then
       begin
-        Slash := Pos('\', Rest);
-        if Slash > 0 then
+        Paths.Add('network://');
+        Names.Add(L('drive.network'));
+        if not IsVibeNetworkRoot(Full) then
         begin
-          Name := Copy(Rest, 1, Slash - 1);
-          Delete(Rest, 1, Slash);
-        end
-        else
-        begin
-          Name := Rest;
-          Rest := '';
+          Paths.Add(Full);
+          Name := VibeNetworkHost(Full);
+          if Name = '' then
+            Name := Full;
+          Names.Add(Name);
         end;
-        if Name = '' then
-          Continue;
-        Acc := IncludeTrailingPathDelimiter(ExcludeTrailingPathDelimiter(Acc)) + Name;
-        FCrumbPaths.Add(Acc);
-        Names.Add(Name);
-      end;
-    end;
+      end
+      else if IsVirtualShellPath(Full) then
+      begin
+        Acc := Full;
+        while Acc <> '' do
+        begin
+          Paths.Insert(0, Acc);
+          Name := DisplayNameForPath(Acc);
+          if IsRecycleBinPath(Acc) then
+            Name := L('bin.title');
+          if Name = '' then
+            Name := L('drive.device');
+          Names.Insert(0, Name);
+          if IsThisPCPath(Acc) then
+            Break;
+          Rest := ParentOfBrowsablePath(Acc);
+          if (Rest = '') or SameText(Rest, Acc) then
+            Break;
+          Acc := Rest;
+        end;
+      end
+      else if Drive = '' then
+      begin
+        Paths.Add(Full);
+        Names.Add(Full);
+      end
+      else
+      begin
+        Acc := IncludeTrailingPathDelimiter(Drive);
+        Paths.Add(Acc);
+        Names.Add(Drive);
 
-    X := 4;
-    for I := 0 to Names.Count - 1 do
-    begin
-      if I > 0 then
-        AddChip('>', '', -1);
-      AddChip(Names[I], FCrumbPaths[I], I);
+        Rest := Full;
+        if StartsText(Acc, Rest) then
+          Delete(Rest, 1, Length(Acc))
+        else if StartsText(Drive, Rest) then
+          Delete(Rest, 1, Length(Drive));
+        if (Rest <> '') and (Rest[1] = '\') then
+          Delete(Rest, 1, 1);
+
+        while Rest <> '' do
+        begin
+          Slash := Pos('\', Rest);
+          if Slash > 0 then
+          begin
+            Name := Copy(Rest, 1, Slash - 1);
+            Delete(Rest, 1, Slash);
+          end
+          else
+          begin
+            Name := Rest;
+            Rest := '';
+          end;
+          if Name = '' then
+            Continue;
+          Acc := IncludeTrailingPathDelimiter(ExcludeTrailingPathDelimiter(Acc)) + Name;
+          Paths.Add(Acc);
+          Names.Add(Name);
+        end;
+      end;
+
+      if Names.Count = 0 then
+      begin
+        ClearCrumbRow;
+        Exit;
+      end;
+
+      { Будь-який рядок крихт: середина зникає однією «…», корінь і хвіст лишаються. }
+      Tail := -1;
+      Avail := 0;
+      if Assigned(FCrumbsBox) then
+        Avail := FCrumbsBox.Width;
+      if (Names.Count >= 3) and (Avail >= 8) and
+         (ChainW(1, Names.Count - 1, False) > Avail) then
+      begin
+        Tail := 1;
+        for K := Names.Count - 2 downto 1 do
+          if ChainW(Names.Count - K, Names.Count - 1, True) <= Avail then
+          begin
+            Tail := K;
+            Break;
+          end;
+      end;
+
+      Key := IntToStr(Tail) + #10 + IntToStr(Ord(FActive)) + #10 +
+        IntToHex(FColors.TextColor, 8) + IntToHex(FColors.SubTextColor, 8) + #10;
+      if Assigned(FCrumbsBox) then
+        Key := Key + IntToStr(Round(Max(FCrumbsBox.Height, 22) * 10));
+      Key := Key + #10 + Paths.Text + #10 + Names.Text;
+      if (Key = FCrumbKey) and (FCrumbsHost.ControlsCount > 0) then
+      begin
+        ApplyHostWidth(True);
+        Exit;
+      end;
+
+      ClearCrumbRow;
+      FCrumbPaths.Assign(Paths);
+      FCrumbNames.Assign(Names);
+      if Assigned(FCrumbsBox) then
+        FCrumbsHost.Height := Max(FCrumbsBox.Height, 22);
+
+      X := 4;
+      if Tail < 0 then
+      begin
+        for I := 0 to Names.Count - 1 do
+        begin
+          if I > 0 then
+            AddChip('>', '', CrumbSepTag);
+          AddChip(Names[I], Paths[I], I);
+        end;
+      end
+      else
+      begin
+        AddChip(Names[0], Paths[0], 0);
+        AddChip('>', '', CrumbSepTag);
+        AddChip(CrumbEllipsisChar, '', CrumbEllipsisTag);
+        FCrumbHideFrom := 1;
+        FCrumbHideTo := Names.Count - Tail - 1;
+        for I := Names.Count - Tail to Names.Count - 1 do
+        begin
+          AddChip('>', '', CrumbSepTag);
+          AddChip(Names[I], Paths[I], I);
+        end;
+      end;
+      FCrumbContentW := X + 8;
+      ApplyHostWidth(True);
+      FCrumbKey := Key;
+    finally
+      Layout.Free;
+      Names.Free;
+      Paths.Free;
     end;
-    FCrumbsHost.Align := TAlignLayout.None;
-    FCrumbsHost.Position.Point := TPointF.Create(0, 0);
-    FCrumbsHost.Height := Max(FCrumbsBox.Height, 22);
-    FCrumbsHost.Width := Max(X + 8, 20);
   finally
-    Layout.Free;
-    Names.Free;
+    FCrumbBusy := False;
   end;
 end;
 
@@ -5649,10 +6568,12 @@ begin
   for I := 0 to FCrumbsHost.ControlsCount - 1 do
   begin
     C := FCrumbsHost.Controls[I];
-    Idx := C.Tag;
-    if (Idx < 0) or (Idx >= FCrumbPaths.Count) then
+    if (AContentX < C.Position.X) or (AContentX >= C.Position.X + C.Width) then
       Continue;
-    if (AContentX >= C.Position.X) and (AContentX < C.Position.X + C.Width) then
+    Idx := C.Tag;
+    if Idx = CrumbEllipsisTag then
+      Exit(CrumbEllipsisTag);
+    if (Idx >= 0) and (Idx < FCrumbPaths.Count) then
       Exit(Idx);
   end;
 end;
@@ -5675,6 +6596,9 @@ begin
   if Assigned(FCrumbsBox) then
     ContentX := X + FCrumbsBox.ViewportPosition.X;
   Idx := HitCrumbIndex(ContentX);
+  { «…» відкривається наведенням. Клік по ній не переходить і не редагує рядок. }
+  if Idx = CrumbEllipsisTag then
+    Exit;
   if (Idx >= 0) and (Idx < FCrumbPaths.Count) then
   begin
     Target := FCrumbPaths[Idx];
@@ -5688,11 +6612,26 @@ end;
 procedure TFilePanel.CrumbsMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
 var
   ContentX: Single;
+  Idx: Integer;
 begin
   ContentX := X;
   if Assigned(FCrumbsBox) then
     ContentX := X + FCrumbsBox.ViewportPosition.X;
-  SetCrumbHover(HitCrumbIndex(ContentX));
+  Idx := HitCrumbIndex(ContentX);
+  if Idx = CrumbEllipsisTag then
+  begin
+    SetCrumbHover(CrumbEllipsisTag);
+    ShowCrumbSkipMenu;
+  end
+  else
+  begin
+    if Idx >= 0 then
+      SetCrumbHover(Idx)
+    else
+      SetCrumbHover(-1);
+    if Idx >= 0 then
+      CloseCrumbSkipMenu;
+  end;
 end;
 
 procedure TFilePanel.CrumbsMouseLeave(Sender: TObject);
@@ -5705,9 +6644,11 @@ var
   I: Integer;
   C: TControl;
   Chip: TRectangle;
+  Hot: Boolean;
 begin
   if AIndex = FCrumbHoverIdx then
     Exit;
+  Hot := (AIndex >= 0) or (AIndex = CrumbEllipsisTag);
   if Assigned(FCrumbsHost) then
     for I := 0 to FCrumbsHost.ControlsCount - 1 do
     begin
@@ -5717,24 +6658,121 @@ begin
       Chip := TRectangle(C);
       if Chip.Tag = FCrumbHoverIdx then
         Chip.Fill.Color := TAlphaColors.Null;
-      if (AIndex >= 0) and (Chip.Tag = AIndex) then
+      if Hot and (Chip.Tag = AIndex) then
         Chip.Fill.Color := FColors.ItemHover;
     end;
   FCrumbHoverIdx := AIndex;
   if Assigned(FCrumbsBox) then
   begin
-    if AIndex >= 0 then
+    if Hot then
       FCrumbsBox.Cursor := crHandPoint
     else
       FCrumbsBox.Cursor := crDefault;
   end;
 end;
 
+procedure TFilePanel.CloseCrumbSkipMenu;
+begin
+  FCrumbMenuAway := 0;
+  if Assigned(FCrumbMenuTimer) then
+    FCrumbMenuTimer.Enabled := False;
+  if Assigned(FCrumbMenu) and FCrumbMenu.IsOpen then
+    FCrumbMenu.IsOpen := False;
+end;
+
+function TFilePanel.CrumbPointerHot(ACtrl: TControl): Boolean;
+var
+  P: TPointF;
+begin
+  Result := False;
+  if (ACtrl = nil) or (not ACtrl.Visible) then
+    Exit;
+  P := ACtrl.ScreenToLocal(Screen.MousePos);
+  Result := ACtrl.LocalRect.Contains(P);
+end;
+
+function TFilePanel.CrumbMenuPointerHot: Boolean;
+begin
+  Result := (FCrumbMenu is TCrumbSkipPopup) and
+    TCrumbSkipPopup(FCrumbMenu).ContainsScreen(Screen.MousePos);
+end;
+
+procedure TFilePanel.CrumbMenuTick(Sender: TObject);
+begin
+  if FDestroying or (FCrumbMenu = nil) or (not FCrumbMenu.IsOpen) then
+  begin
+    if Assigned(FCrumbMenuTimer) then
+      FCrumbMenuTimer.Enabled := False;
+    Exit;
+  end;
+  if CrumbPointerHot(FCrumbEllipsis) or CrumbMenuPointerHot then
+    FCrumbMenuAway := 0
+  else
+  begin
+    Inc(FCrumbMenuAway);
+    if FCrumbMenuAway >= 3 then
+      CloseCrumbSkipMenu;
+  end;
+end;
+
+procedure TFilePanel.ShowCrumbSkipMenu;
+var
+  Menu: TCrumbSkipPopup;
+  I: Integer;
+  P: TPointF;
+begin
+  if FDestroying or (FCrumbEllipsis = nil) then
+    Exit;
+  if (FCrumbHideFrom < 0) or (FCrumbHideTo < FCrumbHideFrom) then
+    Exit;
+  if (FCrumbHideTo >= FCrumbPaths.Count) or (FCrumbHideTo >= FCrumbNames.Count) then
+    Exit;
+  if (FCrumbMenu <> nil) and FCrumbMenu.IsOpen then
+    Exit;
+  if FCrumbMenu = nil then
+  begin
+    Menu := TCrumbSkipPopup.Create(Self);
+    Menu.Panel := Self;
+    Menu.Parent := Self;
+    FCrumbMenu := Menu;
+  end
+  else
+    Menu := TCrumbSkipPopup(FCrumbMenu);
+  if FCrumbMenuTimer = nil then
+  begin
+    FCrumbMenuTimer := TTimer.Create(Self);
+    FCrumbMenuTimer.Interval := 60;
+    FCrumbMenuTimer.Enabled := False;
+    FCrumbMenuTimer.OnTimer := CrumbMenuTick;
+  end;
+  Menu.ApplyTheme(FColors);
+  Menu.ClearItems;
+  for I := FCrumbHideFrom to FCrumbHideTo do
+    Menu.AddFolder(FCrumbNames[I], FCrumbPaths[I]);
+  Menu.ApplyTheme(FColors);
+  P := FCrumbEllipsis.LocalToScreen(TPointF.Create(0, FCrumbEllipsis.Height));
+  FCrumbMenuAway := 0;
+  Menu.PopupAt(P);
+  FCrumbMenuTimer.Enabled := True;
+end;
+
+procedure TFilePanel.CrumbsBoxResize(Sender: TObject);
+begin
+  if FCrumbBusy or FDestroying then
+    Exit;
+  CloseCrumbSkipMenu;
+  if Assigned(FPathEdit) and FPathEdit.Visible then
+    Exit;
+  RebuildBreadcrumbs;
+end;
+
 procedure TFilePanel.BeginPathEdit;
 begin
   if not Assigned(FPathEdit) or not Assigned(FCrumbsBox) then
     Exit;
+  CloseCrumbSkipMenu;
   FCrumbsBox.Visible := False;
+  { Копія з рядка лишає повний шлях, не стиснений вигляд крихт. }
   FPathEdit.Text := GetCurrentPathImpl;
   FPathEdit.Visible := True;
   FPathEdit.SetFocus;
@@ -5756,10 +6794,19 @@ begin
   if AApply and (Target <> '') then
   begin
     SelectPath := '';
-    if TFile.Exists(Target) then
+    if not UiSkipNetworkTouch(Target) and TFile.Exists(Target) then
     begin
       SelectPath := Target;
       Target := ExtractFilePath(Target);
+    end
+    else if UiSkipNetworkTouch(Target) and (ExtractFileExt(Target) <> '') and
+            not IsDriveRoot(Target) then
+    begin
+      { Файл на шаре не проверяем Exists: это и есть зависание. }
+      SelectPath := Target;
+      Target := ExtractFilePath(Target);
+      if Target = '' then
+        Target := SelectPath;
     end;
     if IsBrowsablePath(Target) then
       Navigate(Target, SelectPath);
@@ -6965,7 +8012,8 @@ begin
     else
       Tab.CursorPath := '';
     if (not SameDir) and Assigned(Tab.Entries) and
-       (IsRemotePath(TargetPath) or IsRecycleBinPath(TargetPath)) then
+       (IsRemotePath(TargetPath) or UiSkipNetworkTouch(TargetPath) or
+        IsRecycleBinPath(TargetPath)) then
       Tab.Entries.Clear;
     FTabs[FActiveTabIndex] := Tab;
     var TabCaption := DisplayNameForPath(TargetPath);
@@ -7019,6 +8067,7 @@ begin
     Exit;
   Path := GetCurrentPathImpl;
   FThumbKey := '';
+  FWarmDone := False;
   FForceThumbOrder := True;
   if Assigned(GlobalThumbCache) and (Path <> '') and
      not GlobalThumbCache.ShuttingDown then
@@ -8405,13 +9454,18 @@ begin
             UpdateLoadChrome;
             if IsRecycleBinPath(Path) then
               RefreshThumbs;
-          end;
-          { nil не замінює список і не стартує сусіда, поки потік ще живий. }
+          end
+          else if (TabIdx = FActiveTabIndex) and OrdinaryAnimPath(Path) then
+            DropFolderHold;
+          { nil не замінює список. Корзина чекає виходу потоку: shell ще в finally.
+            Мережа вже віддала останній chunk. Без сигналу права панель після
+            старту лишається з відкладеним читанням. }
           ContinueAfterLoad(TabIdx);
-          if IsRecycleBinPath(Path) and (TabIdx = FActiveTabIndex) and
-             Thr.Finished and not StartupRecycleHolds and
+          if (TabIdx = FActiveTabIndex) and not StartupRecycleHolds and
              (TabIdx < FTabs.Count) and FTabs[TabIdx].Loaded and
-             not FTabs[TabIdx].Loading then
+             not FTabs[TabIdx].Loading and
+             ((IsRecycleBinPath(Path) and Thr.Finished) or
+              (Remote and not IsRecycleBinPath(Path))) then
             SignalListReady;
           Exit;
         end;
@@ -8583,6 +9637,8 @@ begin
           FTabs[TabIdx] := Cur;
           if UnopenedArchiveRoot(Cur, Path) then
             RevertUnopenedArchive(TabIdx, Path, AError);
+          if (TabIdx = FActiveTabIndex) and OrdinaryAnimPath(Path) then
+            DropFolderHold;
         end;
       end
       else
@@ -8724,6 +9780,58 @@ begin
   FreeAndNil(FAnimBmp);
 end;
 
+function TFilePanel.OrdinaryAnimPath(const APath: string): Boolean;
+begin
+  Result := (APath <> '') and
+    not IsVibeNetworkPath(APath) and
+    not IsRecycleBinPath(APath) and
+    not IsRemotePath(APath);
+end;
+
+function TFilePanel.AnimHoldCovers: Boolean;
+var
+  Tab: TFileTab;
+begin
+  Result := False;
+  if FDestroying or FAnimCapture or not FAnimHold or FAnimPlaying then
+    Exit;
+  if (FActiveTabIndex < 0) or (FActiveTabIndex >= FTabs.Count) then
+    Exit;
+  Tab := FTabs[FActiveTabIndex];
+  if not OrdinaryAnimPath(Tab.Path) then
+    Exit;
+  { Список уже у вкладці: малюємо його, навіть якщо тримання лишилось. }
+  if Tab.Loaded and (Tab.LoadThread = nil) and not Tab.Loading then
+    Exit;
+  Result := True;
+end;
+
+procedure TFilePanel.DrawAnimHold(Canvas: TCanvas; const AView: TRectF);
+var
+  Src: TRectF;
+begin
+  if (Canvas = nil) or (AView.Width < 2) or (AView.Height < 2) then
+    Exit;
+  if (FAnimBmp <> nil) and (FAnimBmp.Width > 1) and (FAnimBmp.Height > 1) then
+  begin
+    Src := TRectF.Create(0, 0, FAnimBmp.Width, FAnimBmp.Height);
+    Canvas.DrawBitmap(FAnimBmp, Src, AView, 1, False);
+    Exit;
+  end;
+  Canvas.Font.Family := FluentFontFamily;
+  Canvas.Font.Size := Max(14, Round(FListFontSize * ZoomPercent / 100));
+  Canvas.Fill.Color := FColors.SubTextColor;
+  Canvas.FillText(AView, '…', False, 1, [], TTextAlign.Center, TTextAlign.Center);
+end;
+
+procedure TFilePanel.DropFolderHold;
+begin
+  if not FAnimHold and not FAnimPlaying then
+    Exit;
+  StopPanelAnim;
+  InvalidateView;
+end;
+
 procedure TFilePanel.NoteFolderAnim(const AOld, ANew: string);
 var
   SB: TVertScrollBox;
@@ -8787,11 +9895,18 @@ begin
     FAnimHold := False
   else
     FAnimHold := True;
+  { Звичайний шлях тримає кадр і без знімка: інакше на екрані порожні Entries. }
+  if OrdinaryAnimPath(ANew) then
+    FAnimHold := True;
 end;
 
 procedure TFilePanel.PlayFolderAnim;
 begin
   if not FAnimHold then
+    Exit;
+  if OrdinaryAnimPath(GetCurrentPathImpl) and
+     ((FActiveTabIndex < 0) or (FActiveTabIndex >= FTabs.Count) or
+      not FTabs[FActiveTabIndex].Loaded) then
     Exit;
   FAnimHold := False;
   if FDestroying or (FAnimBmp = nil) or (FAnimKind = paNone) or
@@ -9019,6 +10134,22 @@ var
 begin
   SB := CurrentScrollBox;
   if SB = nil then Exit;
+
+  if AnimHoldCovers then
+  begin
+    VPos := SB.ViewportPosition.Y;
+    ViewH := SB.Height;
+    W := SB.Width;
+    Canvas.BeginScene;
+    try
+      Canvas.Fill.Color := FColors.PanelBackground;
+      Canvas.FillRect(TRectF.Create(0, VPos, W, VPos + ViewH), 0, 0, [], AbsoluteOpacity);
+      DrawAnimHold(Canvas, TRectF.Create(0, VPos, W, VPos + ViewH));
+    finally
+      Canvas.EndScene;
+    end;
+    Exit;
+  end;
 
   Entries := GetCurrentEntries;
   SelectedIndicesRef := GetCurrentSelectedIndices;
@@ -9439,13 +10570,16 @@ begin
     SetFocus;
 
   ClickedIdx := GetIndexAt(X, Y);
+  TotalCount := VisualCount;
+  { Клік по файлу гасить вибіг коліщатка, щоб рядок лишився під курсором. }
+  if (ClickedIdx >= 0) and (ClickedIdx < TotalCount) then
+    StopWheelGlide;
   if NetHeadRow(ClickedIdx) then
   begin
     if (Button = TMouseButton.mbRight) and NetRecentHead(ClickedIdx) then
       ShowNetClearMenu;
     Exit;
   end;
-  TotalCount := VisualCount;
 
   if (Button = TMouseButton.mbLeft) and HasParentDirectory and (ClickedIdx = 0) and
      HitParentRetry(TPointF.Create(X, Y)) then
@@ -10445,40 +11579,6 @@ begin
     NotifyCursorChange;
   end;
   ShowShellMenuForIndex(AVisualIdx);
-end;
-
-procedure TFilePanel.ShowMouseModeMenu;
-const
-  Mark: array[Boolean] of string = ('', #$2713);
-begin
-  if FMouseModeMenu = nil then
-  begin
-    FMouseModeMenu := TFluentPopupMenu.Create(Self);
-    FMouseModeMenu.Parent := Self;
-  end;
-  FMouseModeMenu.ClearItems;
-  FMouseModeMenu.AddItem(L('panel.mouse.vibe'), Mark[not FExplorerMouse],
-    MouseModeVibeClick);
-  FMouseModeMenu.AddItem(L('panel.mouse.explorer'), Mark[FExplorerMouse],
-    MouseModeExplorerClick);
-  FMouseModeMenu.ApplyTheme(FColors);
-  FMouseModeMenu.PopupAtCursor;
-end;
-
-procedure TFilePanel.MouseModeExplorerClick(Sender: TObject);
-begin
-  if Assigned(FOnMouseModePick) then
-    FOnMouseModePick(Self, True)
-  else
-    SetExplorerMouse(True);
-end;
-
-procedure TFilePanel.MouseModeVibeClick(Sender: TObject);
-begin
-  if Assigned(FOnMouseModePick) then
-    FOnMouseModePick(Self, False)
-  else
-    SetExplorerMouse(False);
 end;
 
 procedure TFilePanel.SetExplorerMouse(AExplorer: Boolean);
@@ -11701,7 +12801,22 @@ begin
   if Assigned(Box) and (Box.Position.X > 24) then
     Result := Box.Position.X
   else if FFooterPanel.Width > 140 then
-    Result := FFooterPanel.Width - 102;
+    Result := FFooterPanel.Width - StatusStripReserve;
+end;
+
+function TFilePanel.StatusStripReserve: Single;
+var
+  Box: TControl;
+begin
+  Result := 102;
+  if Assigned(FBtnDetails) and (FBtnDetails.Parent is TControl) and
+     (TControl(FBtnDetails.Parent).Parent = FFooterPanel) then
+  begin
+    Box := TControl(FBtnDetails.Parent);
+    Result := Box.Width + Box.Margins.Right;
+  end;
+  if Result < 6 then
+    Result := 6;
 end;
 
 function TFilePanel.StatusCaption: string;
@@ -11751,9 +12866,34 @@ begin
     Refresh('', True);
 end;
 
-procedure TFilePanel.SetShowFolderSizes(AShow: Boolean);
+procedure TFilePanel.ApplyShownFolderSizes;
 var
   Sorting: Boolean;
+begin
+  if FDestroying then
+    Exit;
+  SyncFolderSizeRoot;
+  if FShowFolderSizes then
+    QueueFolderSizes(GetCurrentEntries)
+  else if Assigned(GlobalFolderSizes) then
+    GlobalFolderSizes.CancelWarm(Self);
+  Sorting := (FActiveTabIndex >= 0) and (FActiveTabIndex < FTabs.Count) and
+    (FTabs[FActiveTabIndex].SortField = sfSize);
+  { Показ только включили: чисел ещё нет, полный пересорт лишь займёт UI.
+    Таймер пересортирует, когда суммы начнут приходить. Выключение — сразу,
+    папки снова нули. }
+  if Sorting and not FShowFolderSizes then
+    ResortActiveEntries(False)
+  else if Sorting then
+  begin
+    FSizeSortPending := True;
+    FSizeSortTick := 0;
+  end;
+  InvalidateView;
+  UpdateStatusText;
+end;
+
+procedure TFilePanel.SetShowFolderSizes(AShow: Boolean);
 begin
   SetFolderSizesShown(AShow);
   if FShowFolderSizes = AShow then
@@ -11763,16 +12903,13 @@ begin
   FSizePaintDue := False;
   if FDestroying then
     Exit;
-  SyncFolderSizeRoot;
-  if AShow then
-    QueueFolderSizes(GetCurrentEntries);
-  Sorting := (FActiveTabIndex >= 0) and (FActiveTabIndex < FTabs.Count) and
-    (FTabs[FActiveTabIndex].SortField = sfSize);
-  if Sorting then
-    ResortActiveEntries(True)
+  { Клик чекбокса в модальных настройках не ждёт обход. Очередь — следующий
+    тик, после того как окно настроек перерисует себя. }
+  FSizeModeDirty := True;
+  if Assigned(FThumbTimer) then
+    FThumbTimer.Enabled := True
   else
-    InvalidateView;
-  UpdateStatusText;
+    ApplyShownFolderSizes;
 end;
 
 procedure TFilePanel.ApplyUiSettings(const ASettings: TAppSettings);
@@ -11842,6 +12979,7 @@ begin
     FBtnQuickView.Visible := ASettings.ShowQuickAccess;
     ViewChanged := True;
   end;
+  SyncStatusButtons;
 
   if Assigned(FTabsBar) then
     FTabsBar.SetTabChrome(ASettings.ShowTabIcons, ASettings.EqualTabWidth);
@@ -12007,6 +13145,8 @@ begin
     TText(FBtnTiles.Children[0]).TextSettings.FontColor := AColors.TextColor;
   if Assigned(FBtnQuickView) and (FBtnQuickView.ChildrenCount > 0) then
     TText(FBtnQuickView.Children[0]).TextSettings.FontColor := AColors.TextColor;
+  if Assigned(FBtnBranch) and (FBtnBranch.ChildrenCount > 0) then
+    TText(FBtnBranch.Children[0]).TextSettings.FontColor := AColors.TextColor;
   if Assigned(FPreview) then
     FPreview.ApplyTheme(AColors);
 
@@ -12425,6 +13565,8 @@ begin
     Exit;
   if not FTabs[FActiveTabIndex].BranchView then
   begin
+    if IsVibeNetworkPath(Path) or IsUncPath(Path) or IsRemotePath(Path) then
+      Exit;
     if IsThisPCPath(Path) then
     begin
       ShowNotice(L('panel.branch.thispc'));
@@ -12443,6 +13585,7 @@ begin
   Tab.Loaded := False;
   FTabs[FActiveTabIndex] := Tab;
   Refresh('', False);
+  SyncStatusButtons;
 end;
 
 procedure TFilePanel.StyleHistBtn(ABtn: TFluentButton; AEnabled: Boolean);
@@ -13124,6 +14267,7 @@ begin
     if (ViewMode = vmTiles) and not FDestroying then
     begin
       FThumbKey := '';
+      FWarmDone := False;
       RefreshThumbs;
     end
     else if Assigned(FThumbTimer) and not FDestroying then
@@ -13201,7 +14345,8 @@ begin
   if IconKey <> FThumbIconKey then
   begin
     FThumbIconKey := IconKey;
-    if Assigned(GlobalIconCache) and not IsRemotePath(GetCurrentPathImpl) then
+    if Assigned(GlobalIconCache) and not IsRemotePath(GetCurrentPathImpl) and
+       not IsVibeNetworkRoot(GetCurrentPathImpl) then
       GlobalIconCache.PrefetchTypes(GetCurrentEntries, Bucket, IconSceneScale);
   end;
   if Assigned(FThumbTimer) then
@@ -13259,8 +14404,12 @@ begin
     Exit;
 
   Allowed := (ViewMode = vmTiles) and (TileSize >= 64);
+  { Корінь «Сеть» — вузли і шари, не файли. Прев’ю папки чіпає оболонку і тримає UI. }
+  if Allowed and IsVibeNetworkRoot(GetCurrentPathImpl) then
+    Allowed := False;
+  { По мережі вибіг замовляє видимі одразу. Смуга і стрибок лишають 250 мс. }
   if Allowed and IsRemotePath(GetCurrentPathImpl) and
-     (IsOffline or not WantRemoteThumbs) then
+     (IsOffline or ((not FThumbFromWheel) and not WantRemoteThumbs)) then
     Allowed := False;
   if not Allowed or not ThumbOrderRange(StartIdx, EndIdx) then
   begin
@@ -13315,9 +14464,155 @@ begin
     FThumbTimer.Enabled := True;
 end;
 
+procedure TFilePanel.OrderIdleThumbs(out AHold: Boolean);
+const
+  IdleMs = 400;
+  MaxN = 100;
+  NearRows = 4;
+var
+  Paths, Hints: TList<string>;
+  Entries: uFileModel.TFileEntryList;
+  Entry: TFileEntry;
+  SB: TVertScrollBox;
+  Cols, TS, Total, StartIdx, EndIdx, VisRow0, VisRow1, LastRow, Added, D, Row, Limit, Room: Integer;
+  TileH, SlotW, PadX: Single;
+  Path, Hint, Folder: string;
+  NowTick: UInt64;
+
+  procedure AddRow(ARow: Integer);
+  var
+    Base, C, Vis, Actual: Integer;
+  begin
+    if (ARow < 0) or (ARow > LastRow) or (Added >= Limit) then
+      Exit;
+    Base := ARow * Cols;
+    for C := 0 to Cols - 1 do
+    begin
+      if Added >= Limit then
+        Exit;
+      Vis := Base + C;
+      if Vis >= Total then
+        Exit;
+      if (EndIdx >= StartIdx) and (Vis >= StartIdx) and (Vis <= EndIdx) then
+        Continue;
+      if not VisualToActual(Vis, Actual) then
+        Continue;
+      Entry := Entries[Actual];
+      Path := EntryViewPath(Entry);
+      if Path = '' then
+        Continue;
+      Hint := Entry.Name;
+      if not IsThumbCandidate(Path, Entry.IsDirectory, Hint) then
+        Continue;
+      if not GlobalThumbCache.NeedsWarm(Path, Hint) then
+        Continue;
+      Paths.Add(Path);
+      Hints.Add(Hint);
+      Inc(Added);
+    end;
+  end;
+
+begin
+  AHold := False;
+  if FDestroying or not Assigned(GlobalThumbCache) or
+     GlobalThumbCache.ShuttingDown or not GlobalThumbCache.Enabled or
+     not GlobalThumbCache.WorkersEnabled then
+    Exit;
+  { Докладний режим і мережа: лише видимі, як і раніше. }
+  if (ViewMode <> vmTiles) or (TileSize < 64) or IsOffline or
+     IsRemotePath(GetCurrentPathImpl) then
+    Exit;
+
+  Folder := ExcludeTrailingPathDelimiter(GetCurrentPathImpl);
+  NowTick := TThread.GetTickCount64;
+  if not SameText(Folder, FWarmPath) then
+  begin
+    FWarmPath := Folder;
+    FWarmTick := NowTick;
+    FWarmDone := False;
+    FWarmFull := False;
+  end;
+  if FWarmDone then
+    Exit;
+
+  AHold := True;
+  if FThumbDirty or (FThumbKey = '') or (FThumbKey = cThumbKeyIdle) then
+    Exit;
+  if (NowTick - FWarmTick < IdleMs) or
+     ((FThumbMoveTick <> 0) and (NowTick - FThumbMoveTick < IdleMs)) then
+    Exit;
+  if not GlobalThumbCache.IdleForWarm then
+    Exit;
+  Room := GlobalThumbCache.WarmRoom;
+  if Room <= 0 then
+  begin
+    FWarmFull := True;
+    FWarmDone := True;
+    AHold := False;
+    Exit;
+  end;
+  Limit := MaxN;
+  if Room < Limit then
+    Limit := Room;
+  if not ThumbOrderRange(StartIdx, EndIdx) then
+  begin
+    FWarmDone := True;
+    AHold := False;
+    Exit;
+  end;
+
+  SB := CurrentScrollBox;
+  Entries := GetCurrentEntries;
+  Total := VisualCount;
+  if (SB = nil) or not Assigned(Entries) or (Total <= 0) or (EndIdx < StartIdx) then
+  begin
+    FWarmDone := True;
+    AHold := False;
+    Exit;
+  end;
+  GetTileLayout(Max(1, SB.Width - SCROLLBAR_RESERVE), Cols, TS, TileH, SlotW, PadX);
+  if (Cols <= 0) or (TileH <= 0) or (TS <= 0) or (SlotW <= 0) or (PadX < -1) then
+    Exit;
+  VisRow0 := StartIdx div Cols;
+  VisRow1 := EndIdx div Cols;
+  LastRow := (Total - 1) div Cols;
+
+  Paths := TList<string>.Create;
+  Hints := TList<string>.Create;
+  try
+    Added := 0;
+    for D := 1 to NearRows do
+      AddRow(VisRow1 + D);
+    for D := 1 to NearRows do
+      AddRow(VisRow0 - D);
+    Row := VisRow1 + NearRows + 1;
+    while (Row <= LastRow) and (Added < Limit) do
+    begin
+      AddRow(Row);
+      Inc(Row);
+    end;
+    Row := VisRow0 - NearRows - 1;
+    while (Row >= 0) and (Added < Limit) do
+    begin
+      AddRow(Row);
+      Dec(Row);
+    end;
+    if Added = 0 then
+    begin
+      FWarmDone := True;
+      AHold := False;
+      Exit;
+    end;
+    GlobalThumbCache.Warm(Paths.ToArray, Hints.ToArray, TileSize);
+  finally
+    Paths.Free;
+    Hints.Free;
+  end;
+end;
+
 procedure TFilePanel.ThumbTimerTick(Sender: TObject);
 var
-  HoldFocus: Boolean;
+  HoldFocus, WarmHold: Boolean;
   Pause: UInt64;
 begin
   if FDestroying then
@@ -13326,7 +14621,13 @@ begin
       FThumbTimer.Enabled := False;
     Exit;
   end;
+  if FSizeModeDirty then
+  begin
+    FSizeModeDirty := False;
+    ApplyShownFolderSizes;
+  end;
   HoldFocus := False;
+  WarmHold := False;
   if Assigned(GlobalThumbCache) and GlobalThumbCache.Enabled then
   begin
     { Воркеры включаются после первой загрузки каталога. Пока их нет, заказ
@@ -13338,7 +14639,9 @@ begin
     end
     else if FThumbDirty then
     begin
-      if IsRemotePath(GetCurrentPathImpl) then
+      if FThumbFromWheel then
+        Pause := 0
+      else if IsRemotePath(GetCurrentPathImpl) then
         Pause := 250
       else
         Pause := 80;
@@ -13417,7 +14720,10 @@ begin
       UpdateStatusText;
     end;
   end;
-  if not HoldFocus and
+  OrderIdleThumbs(WarmHold);
+  var SizeHold := False;
+  OrderIdleFolderSizes(SizeHold);
+  if not HoldFocus and not WarmHold and not SizeHold and
      (not Assigned(GlobalThumbCache) or not GlobalThumbCache.HasWork) and
      (not Assigned(GlobalIconCache) or not GlobalIconCache.HasWork) and
      (not Assigned(GlobalMetaCache) or not GlobalMetaCache.HasWork) and
@@ -13973,7 +15279,8 @@ begin
   if (Actual >= 0) and (Actual < Entries.Count) then
   begin
     if Entries[Actual].IsDirectory or
-       (TFile.Exists(Entries[Actual].FullPath) and
+       ((not UiSkipNetworkTouch(Entries[Actual].FullPath)) and
+        TFile.Exists(Entries[Actual].FullPath) and
         IsArchiveFileName(Entries[Actual].FullPath)) or
        (IsArchiveFileName(Entries[Actual].Name) and
         SplitArchivePath(Entries[Actual].FullPath, Arc, Inner)) then
@@ -14835,8 +16142,9 @@ end;
 procedure TFilePanel.WatchTab(AIndex: Integer; AFromRetry: Boolean);
 var
   Tab: TFileTab;
-  Watch, Arc, Inner: string;
+  Watch, Arc, Inner, Root: string;
   Known, Remote: Boolean;
+  DT: Cardinal;
 begin
   if not FDestroying then
     SyncFolderSizeRoot;
@@ -14853,6 +16161,24 @@ begin
     if Assigned(Tab.Watcher) then
       Tab.Watcher.Stop;
     Exit;
+  end;
+  { «Нет корня» у отключённой шары: Exists в Watch вешает UI. Неизвестный
+    тип сюда не входит — его Watch сам откладывает и повторяет. }
+  if Known then
+  begin
+    Root := ExtractFileDrive(Tab.Path);
+    if (Length(Root) >= 2) and (Root[2] = ':') then
+    begin
+      if Root[Length(Root)] <> '\' then
+        Root := Root + '\';
+      if DriveTypeCached(Root, DT) and
+         ((DT = DRIVE_NO_ROOT_DIR) or (DT = DRIVE_UNKNOWN)) then
+      begin
+        if Assigned(Tab.Watcher) then
+          Tab.Watcher.Stop;
+        Exit;
+      end;
+    end;
   end;
   if Tab.Loading or (Tab.LoadError <> '') then
     Exit;
@@ -15215,8 +16541,11 @@ begin
     end;
     if TargetIdx = FActiveTabIndex then
     begin
-      if FAnimHold then
+      if FAnimHold or FAnimPlaying then
+      begin
         StopPanelAnim;
+        InvalidateView;
+      end;
       if ASelectPath <> '' then
       begin
         FFilterReady := False;
@@ -15253,6 +16582,7 @@ begin
       FFilterMap.Clear;
   end;
 
+  { Вкладка, не фокус панелі: список малюється і коли панель не активна. }
   Active := TargetIdx = FActiveTabIndex;
   Focus := AFocus;
   if (Focus = '') and (ASelectPath <> '') then
@@ -15280,6 +16610,7 @@ begin
     if not APartial then
     begin
       FThumbKey := '';
+      FWarmDone := False;
       RefreshThumbs;
     end;
     if AllowStartupListReady(APath, List.Count, True) and

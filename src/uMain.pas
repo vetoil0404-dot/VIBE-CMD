@@ -84,7 +84,7 @@ type
     FCmdBar: TLayout;
     FCmdBack: TRectangle;
     FCmdTopLine: TRectangle;
-    FCmdIcon: TText;
+    FCmdIcon: TFluentButton;
     FCmdPath: TText;
     FCmdSplit: TRectangle;
     FCmdEdit: TFluentEdit;
@@ -114,6 +114,20 @@ type
     FPendingMaximized: Boolean;
     FCenterAtShow: Boolean;
     FCenterOnRestore: Boolean;
+    { Відновлення зі згорнутого розгорнутого. Два кадри замало:
+      пізній SC_RESTORE і SetWindowPos від FMX приходять уже після них
+      і знімають максимум. Тримаємо до FTaskbarMaxUntil. }
+    FTaskbarMaxHold: Boolean;
+    FTaskbarMaxUntil: UInt64;
+    FTaskbarEnsureTries: Integer;
+    FTaskbarEnsureQueued: Boolean;
+    { Своя пам'ять «було розгорнуте»: WPF_RESTORETOMAXIMIZED на згорнутому
+      вікні часто вже порожній, а на розгорнутому він є і в кнопки. }
+    FRestoreMaximized: Boolean;
+    { Кнопка квадратиків. Подвійний клік заголовка і панель цей прапор не ставлять. }
+    FUserUnmaximize: Boolean;
+    FSeenIconic: Boolean;
+    FInTaskbarMaxFix: Boolean;
     FStartupDone: Boolean;
     FFading: Boolean;
     FStartupPhase: Integer;
@@ -163,6 +177,7 @@ type
     procedure BuildCommandLine;
     procedure CmdBarResize(Sender: TObject);
     procedure LayoutCmdBar;
+    procedure CmdIconClick(Sender: TObject);
     procedure SyncCmdPath;
     procedure BuildWorkArea;
     procedure LayoutFunctionBar;
@@ -173,6 +188,7 @@ type
     function CalcMinWindowWidth: Integer;
     procedure ApplyMinWindowWidth;
     procedure PreviewActiveChanged(Sender: TObject);
+    procedure PanelStatusChrome(Sender: TObject);
     function CenterBandWidth: Single;
     procedure ApplyCenterBandLayout;
     procedure BuildOpPill;
@@ -217,6 +233,10 @@ type
     function IsWindowMaximized: Boolean;
     function CurrentWorkArea: TRectF;
     procedure CaptureNormalGeometry;
+    procedure HoldTaskbarMaxRestore;
+    procedure ClearTaskbarMaxHold;
+    function TaskbarMaxLatched: Boolean;
+    procedure EnsureTaskbarMaximized;
     procedure ApplyStartupGeometry;
     function CalcMinWindowHeight: Integer;
     procedure ApplyMinWindowHeight;
@@ -288,7 +308,6 @@ type
     procedure OnSelModeExplorer(Sender: TObject);
     procedure OnSelModeVibe(Sender: TObject);
     procedure SetMouseSelectMode(AExplorer: Boolean);
-    procedure PanelMouseModePick(Sender: TObject; AExplorer: Boolean);
     procedure BuildSelMenu;
     procedure AskSelectMask(ASelect: Boolean);
     procedure ShowSearch;
@@ -401,7 +420,7 @@ const
   LAUNCH_PATH_CHARS = 2048;
   TITLEBAR_HEIGHT = 40;
   CAPTION_BTN_W = 47;
-  APP_VERSION_FALLBACK = '1.0.3';
+  APP_VERSION_FALLBACK = '1.0.4';
   VIBE_NEON = $FF00D4FF;
   VIBE_MONO_FONT = 'Cascadia Mono';
   ICON_CHROME_MIN = #$E921;
@@ -1492,6 +1511,7 @@ begin
     FStartupTimer.Enabled := True;
   end;
   ArmAutoUpdate(Self, FSettings);
+  ArmLangFetch(FSettings);
 end;
 
 procedure TMainForm.DoClose(var CloseAction: TCloseAction);
@@ -1648,6 +1668,8 @@ var
   NavDelta: Integer;
   XBtn: Word;
   KeyState: TKeyboardState;
+  WasIconic: Boolean;
+  UserRestore: Boolean;
 begin
   if (GHookForm = nil) or (GHookForm.FOldWndProc = nil) then
     Exit(DefWindowProc(hWnd, Msg, wParam, lParam));
@@ -1854,6 +1876,53 @@ begin
       end;
 
 
+    WM_WINDOWPOSCHANGING:
+      { Поки тримаємо відновлення з панелі, FMX встигає SetWindowPos
+        звичайним прямокутником і знімає розгортання. Менший за робочу
+        область розмір у цей кадр не пропускати. }
+      if GHookForm.TaskbarMaxLatched and IsZoomed(hWnd) and (lParam <> 0) then
+      begin
+        var Wp := PWindowPos(lParam);
+        if (Wp^.flags and SWP_NOSIZE) = 0 then
+        begin
+          var Mon := MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+          var Info: TMonitorInfo;
+          FillChar(Info, SizeOf(Info), 0);
+          Info.cbSize := SizeOf(Info);
+          if GetMonitorInfo(Mon, @Info) then
+          begin
+            var WorkW := Info.rcWork.Right - Info.rcWork.Left;
+            var WorkH := Info.rcWork.Bottom - Info.rcWork.Top;
+            if (Wp^.cx < WorkW - 16) or (Wp^.cy < WorkH - 16) then
+              Wp^.flags := Wp^.flags or SWP_NOSIZE or SWP_NOMOVE;
+          end;
+        end;
+      end;
+
+    WM_SIZE:
+      if wParam = SIZE_MINIMIZED then
+      begin
+        GHookForm.FSeenIconic := True;
+        GHookForm.FTaskbarEnsureTries := 0;
+      end
+      else if (wParam = SIZE_RESTORED) and GHookForm.FRestoreMaximized and
+              not GHookForm.FUserUnmaximize and not GHookForm.FInTaskbarMaxFix and
+              (GHookForm.FSeenIconic or GHookForm.TaskbarMaxLatched) then
+      begin
+        { Проміжний кадр панелі і пізній SetWindowPos ставлять звичайний
+          розмір уже після максимуму. Повернути розгортання, поки засувка жива. }
+        GHookForm.EnsureTaskbarMaximized;
+      end
+      else if (wParam = SIZE_MAXIMIZED) and GHookForm.FRestoreMaximized and
+              not GHookForm.FUserUnmaximize and
+              (GHookForm.FSeenIconic or GHookForm.TaskbarMaxLatched) then
+      begin
+        GHookForm.FSeenIconic := False;
+        GHookForm.HoldTaskbarMaxRestore;
+      end
+      else if wParam = SIZE_RESTORED then
+        GHookForm.FSeenIconic := False;
+
     WM_SYSCOMMAND:
       begin
         Cmd := NativeUInt(wParam) and $FFF0;
@@ -1866,33 +1935,80 @@ begin
         if (Cmd = SC_MAXIMIZE) or (Cmd = SC_RESTORE) or (Cmd = SC_MINIMIZE) then
         begin
           if Cmd = SC_MAXIMIZE then
+          begin
+            GHookForm.FRestoreMaximized := True;
             GHookForm.CaptureNormalGeometry;
+          end;
+
+          { Не скидати прапор, якщо IsZoomed уже хибний: інакше панель
+            запам'ятає «було звичайне» і відновить не максимум. }
+          if (Cmd = SC_MINIMIZE) and not IsIconic(hWnd) and IsZoomed(hWnd) then
+            GHookForm.FRestoreMaximized := True;
+
+          WasIconic := False;
+          UserRestore := False;
+          if Cmd = SC_RESTORE then
+          begin
+            UserRestore := GHookForm.FUserUnmaximize;
+            GHookForm.FUserUnmaximize := False;
+            WasIconic := IsIconic(hWnd);
+
+            if UserRestore then
+            begin
+              { Кнопка: зняти розгортання. Утримання панелі тут заважає. }
+              GHookForm.ClearTaskbarMaxHold;
+              GHookForm.FRestoreMaximized := False;
+              GHookForm.FSeenIconic := False;
+            end
+            else if GHookForm.FRestoreMaximized and
+                    (GHookForm.TaskbarMaxLatched or WasIconic or
+                     GHookForm.FSeenIconic) then
+            begin
+              { Панель, не кнопка. DefWindowProc(SC_RESTORE) на вже
+                розгорнутому вікні знімає максимум. Пізній SC_RESTORE
+                приходить уже після першого кадру — його теж не віддавати. }
+              GHookForm.FRestoreMaximized := True;
+              GHookForm.EnsureTaskbarMaximized;
+              Result := 0;
+              TThread.ForceQueue(nil,
+                procedure
+                begin
+                  if (GHookForm = nil) or (hWnd = 0) or IsIconic(hWnd) then
+                    Exit;
+                  PostMessage(hWnd, WM_REFRESH_FOCUS, 0, 0);
+                end);
+              Exit;
+            end
+            else if IsZoomed(hWnd) then
+            begin
+              { Подвійний клік або системне меню вже після засувки панелі. }
+              GHookForm.ClearTaskbarMaxHold;
+              GHookForm.FRestoreMaximized := False;
+              GHookForm.FSeenIconic := False;
+            end;
+          end;
 
           Result := DefWindowProc(hWnd, Msg, wParam, lParam);
 
           TThread.ForceQueue(nil,
             procedure
             var
-              LPlacement: TWindowPlacement;
               Maxed: Boolean;
             begin
               if (GHookForm = nil) or (hWnd = 0) or not Assigned(GHookForm.FSettings) then
                 Exit;
-              { showCmd после восстановления с панели часто SW_SHOWNORMAL,
-                хотя окно уже развёрнуто. Ориентир — само окно. }
+              if GHookForm.TaskbarMaxLatched and not UserRestore then
+                Exit;
               Maxed := IsZoomed(hWnd);
-              if (not Maxed) and IsIconic(hWnd) then
-              begin
-                FillChar(LPlacement, SizeOf(LPlacement), 0);
-                LPlacement.length := SizeOf(LPlacement);
-                if GetWindowPlacement(hWnd, @LPlacement) then
-                  Maxed := (LPlacement.flags and WPF_RESTORETOMAXIMIZED) <> 0;
-              end;
+              if (not Maxed) and IsIconic(hWnd) and GHookForm.FRestoreMaximized then
+                Maxed := True;
               GHookForm.FSettings.WindowMaximized := Maxed;
               { Поверх IsZoomed не писать ни wsNormal, ни wsMaximized:
                 FMX от wsMaximized снимает разворот и ставит его снова.
-                Свёрнутое тоже не трогать: wsNormal разворачивает его обратно. }
-              if (not IsZoomed(hWnd)) and (not IsIconic(hWnd)) and (not Maxed) then
+                Свёрнутое тоже не трогать: wsNormal разворачивает его обратно.
+                Кадр панелі сюди не входить: він вийшов вище. }
+              if (UserRestore or ((Cmd = SC_RESTORE) and not WasIconic)) and
+                 (not IsZoomed(hWnd)) and (not IsIconic(hWnd)) and (not Maxed) then
                 GHookForm.WindowState := TWindowState.wsNormal;
               GHookForm.UpdateWindowButtons;
               if not IsIconic(hWnd) then
@@ -2123,6 +2239,77 @@ begin
   {$ENDIF}
 end;
 
+procedure TMainForm.ClearTaskbarMaxHold;
+begin
+  FTaskbarMaxHold := False;
+  FTaskbarMaxUntil := 0;
+  FTaskbarEnsureTries := 0;
+end;
+
+function TMainForm.TaskbarMaxLatched: Boolean;
+begin
+  if FUserUnmaximize or (FTaskbarMaxUntil = 0) then
+    Exit(False);
+  if GetTickCount64 >= FTaskbarMaxUntil then
+  begin
+    ClearTaskbarMaxHold;
+    Exit(False);
+  end;
+  FTaskbarMaxHold := True;
+  Result := True;
+end;
+
+procedure TMainForm.HoldTaskbarMaxRestore;
+const
+  HOLD_MS = 1500;
+begin
+  if FUserUnmaximize then
+    Exit;
+  FTaskbarMaxHold := True;
+  FTaskbarMaxUntil := GetTickCount64 + HOLD_MS;
+end;
+
+procedure TMainForm.EnsureTaskbarMaximized;
+var
+  Wnd: HWND;
+begin
+  if FUserUnmaximize or not FRestoreMaximized then
+    Exit;
+  HoldTaskbarMaxRestore;
+  Wnd := FormToHWND(Self);
+  if (Wnd <> 0) and not FInTaskbarMaxFix and not IsZoomed(Wnd) then
+  begin
+    FInTaskbarMaxFix := True;
+    ShowWindow(Wnd, SW_SHOWMAXIMIZED);
+    FInTaskbarMaxFix := False;
+  end;
+  if FTaskbarEnsureQueued or (FTaskbarEnsureTries >= 4) then
+    Exit;
+  Inc(FTaskbarEnsureTries);
+  FTaskbarEnsureQueued := True;
+  TThread.ForceQueue(nil,
+    procedure
+    var
+      H: HWND;
+    begin
+      if GHookForm = nil then
+        Exit;
+      GHookForm.FTaskbarEnsureQueued := False;
+      if GHookForm.FUserUnmaximize or not GHookForm.TaskbarMaxLatched then
+        Exit;
+      H := FormToHWND(GHookForm);
+      if (H <> 0) and not IsZoomed(H) then
+      begin
+        GHookForm.FInTaskbarMaxFix := True;
+        ShowWindow(H, SW_SHOWMAXIMIZED);
+        GHookForm.FInTaskbarMaxFix := False;
+      end;
+      if Assigned(GHookForm.FSettings) then
+        GHookForm.FSettings.WindowMaximized := True;
+      GHookForm.UpdateWindowButtons;
+    end);
+end;
+
 procedure TMainForm.CaptureNormalGeometry;
 begin
   if (csDestroying in ComponentState) or not Assigned(FSettings) then
@@ -2130,6 +2317,10 @@ begin
 
   {$IFDEF MSWINDOWS}
   var hWnd := FormToHWND(Self);
+  { Не скидати утримання тут. Саме кадр IsZoomed після панелі пише
+    звичайний розмір, якщо прапорець зняти в цю мить. }
+  if TaskbarMaxLatched then
+    Exit;
   if hWnd <> 0 then
   begin
     // Если окно свернуто или развернуто — НЕ сохраняем геометрию,
@@ -2628,7 +2819,10 @@ begin
     if GLaunch.Minimize then
       ShowCmd := SW_SHOWNA
     else if FPendingMaximized then
-      ShowCmd := SW_SHOWMAXIMIZED
+    begin
+      ShowCmd := SW_SHOWMAXIMIZED;
+      FRestoreMaximized := True;
+    end
     else
       ShowCmd := SW_SHOWNA;
     FPendingMaximized := False;
@@ -3230,9 +3424,19 @@ procedure TMainForm.OnMaxClick(Sender: TObject);
 begin
   {$IFDEF MSWINDOWS}
   if IsZoomed(FormToHWND(Self)) then
-    NativeSysCommand(SC_RESTORE)
+  begin
+    { Лише ця кнопка. SC_RESTORE з панелі той самий і має лишити максимум. }
+    FUserUnmaximize := True;
+    ClearTaskbarMaxHold;
+    FRestoreMaximized := False;
+    FSeenIconic := False;
+    NativeSysCommand(SC_RESTORE);
+  end
   else
+  begin
+    FRestoreMaximized := True;
     NativeSysCommand(SC_MAXIMIZE);
+  end;
   {$ELSE}
   if WindowState = TWindowState.wsMaximized then
     WindowState := TWindowState.wsNormal
@@ -3343,6 +3547,19 @@ var
 begin
   if not Assigned(FActivePanel) or (APath = '') then
     Exit;
+  if LaunchSkipStat(APath) then
+  begin
+    if (ExtractFileExt(APath) <> '') and not IsDriveRoot(APath) then
+    begin
+      ParentDir := ExtractFileDir(APath);
+      if ParentDir = '' then
+        ParentDir := APath;
+      FActivePanel.Navigate(ParentDir, APath);
+    end
+    else
+      FActivePanel.Navigate(APath);
+    Exit;
+  end;
   if TDirectory.Exists(APath) then
     FActivePanel.Navigate(APath)
   else
@@ -4183,7 +4400,7 @@ begin
     begin
       if (BtnLeft < W + 16) and (Host is TControl) and
          (TControl(Host).Width > 140) then
-        BtnLeft := TControl(Host).Width - 102;
+        BtnLeft := TControl(Host).Width - Panel.StatusStripReserve;
       TextEnd := 12 + MeasurePillText(Panel.StatusCaption, 11);
       if TextEnd > BtnLeft - 16 then
         TextEnd := BtnLeft - 16;
@@ -4487,11 +4704,6 @@ begin
   FSettings.SaveAsync;
 end;
 
-procedure TMainForm.PanelMouseModePick(Sender: TObject; AExplorer: Boolean);
-begin
-  SetMouseSelectMode(AExplorer);
-end;
-
 procedure TMainForm.OnSelModeExplorer(Sender: TObject);
 begin
   SetMouseSelectMode(True);
@@ -4559,9 +4771,9 @@ begin
   FLeftPanel.OnPreviewActive := PreviewActiveChanged;
   FLeftPanel.OnCursorChange := PanelCursorChanged;
   FLeftPanel.OnStatusView := PanelStatusView;
-  FLeftPanel.OnMouseModePick := PanelMouseModePick;
   FLeftPanel.OnRecycleAct := RecycleAct;
   FLeftPanel.OnPinDock := PinDockPath;
+  FLeftPanel.OnStatusChrome := PanelStatusChrome;
 
   FRightPanel := TFilePanel.Create(Self);
   FRightPanel.Parent := FWorkArea;
@@ -4571,9 +4783,9 @@ begin
   FRightPanel.OnPreviewActive := PreviewActiveChanged;
   FRightPanel.OnCursorChange := PanelCursorChanged;
   FRightPanel.OnStatusView := PanelStatusView;
-  FRightPanel.OnMouseModePick := PanelMouseModePick;
   FRightPanel.OnRecycleAct := RecycleAct;
   FRightPanel.OnPinDock := PinDockPath;
+  FRightPanel.OnStatusChrome := PanelStatusChrome;
 
   FCenterCluster := TLayout.Create(Self);
   FCenterCluster.Parent := FWorkArea;
@@ -4632,18 +4844,9 @@ begin
   FCmdTopLine.Fill.Kind := TBrushKind.Solid;
   FCmdTopLine.HitTest := False;
 
-  FCmdIcon := TText.Create(Self);
+  FCmdIcon := TFluentButton.Create(Self);
+  FCmdIcon.Setup(FCmdBar, CMD_PROMPT_ICON, '', fbkSubtle, CmdIconClick);
   FCmdIcon.Align := TAlignLayout.None;
-  FCmdIcon.Parent := FCmdBar;
-  FCmdIcon.HitTest := False;
-  FCmdIcon.WordWrap := False;
-  FCmdIcon.Text := CMD_PROMPT_ICON;
-  FCmdIcon.TextSettings.Font.Family := FluentIconFamily;
-  FCmdIcon.Font.Family := FluentIconFamily;
-  FCmdIcon.TextSettings.Font.Size := 16;
-  FCmdIcon.Font.Size := 16;
-  FCmdIcon.TextSettings.HorzAlign := TTextAlign.Center;
-  FCmdIcon.TextSettings.VertAlign := TTextAlign.Center;
 
   FCmdPath := TText.Create(Self);
   FCmdPath.Align := TAlignLayout.None;
@@ -4799,7 +5002,7 @@ begin
     FCmdBack.SetBounds(0, 0, W, H);
   if Assigned(FCmdTopLine) then
     FCmdTopLine.SetBounds(0, 0, W, 1);
-  FCmdIcon.SetBounds(8, (H - 18) / 2, 18, 18);
+  FCmdIcon.SetBounds(4, (H - 28) / 2, 28, 28);
   if FCmdPath.Text <> Shown then
     FCmdPath.Text := Shown;
   FCmdPath.SetBounds(PathX, 0, PathW, H);
@@ -5079,6 +5282,12 @@ begin
   if not FSplitDragging then
     LayoutWorkArea;
   UpdateViewButtons;
+end;
+
+procedure TMainForm.PanelStatusChrome(Sender: TObject);
+begin
+  if Assigned(FOpPill) and FOpPill.Visible and not OpPillOnRail then
+    LayoutOpPill;
 end;
 
 procedure TMainForm.LayoutWorkArea;
@@ -5757,6 +5966,19 @@ begin
   Result := True;
 end;
 
+procedure TMainForm.CmdIconClick(Sender: TObject);
+var
+  Base: string;
+begin
+  Base := '';
+  if Assigned(FActivePanel) then
+    Base := FActivePanel.CurrentPath;
+  if LaunchCmdLine('cmd', Base) then
+    Exit;
+  if Assigned(FActivePanel) then
+    FActivePanel.ShowNotice(L('main.notice.nolaunch'));
+end;
+
 procedure TMainForm.CmdLineSubmit(Sender: TObject);
 var
   Cmd, Target, Base: string;
@@ -6168,10 +6390,7 @@ begin
   if Assigned(FCmdSplit) then
     FCmdSplit.Fill.Color := AColors.DividerColor;
   if Assigned(FCmdIcon) then
-  begin
-    FCmdIcon.TextSettings.FontColor := AColors.SubTextColor;
-    FCmdIcon.Color := AColors.SubTextColor;
-  end;
+    FCmdIcon.ApplyTheme(AColors);
   if Assigned(FCmdPath) then
   begin
     FCmdPath.TextSettings.FontColor := AColors.SubTextColor;

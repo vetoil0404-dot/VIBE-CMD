@@ -120,6 +120,8 @@ type
     SingleInstance: Boolean;
     { Смена папки. Новая установка — paNone, без задержки. }
     PanelAnim: TPanelAnim;
+    { Behavior/MediaVolume: 0..100. Громкость быстрого просмотра между запусками. }
+    MediaVolume: Integer;
     { GitHub owner/repo, автопроверка, канал test,
       пропущенные tag_name через «|», дата последней проверки yyyy-mm-dd.
       Маска файла релиза от разрядности exe, в ini её нет. }
@@ -177,6 +179,8 @@ procedure SetSettingsIniOverride(const APath: string);
 function ActiveSettingsIni: string;
 function ReadFontPhrase: string;
 procedure WriteFontPhrase(const AText: string);
+{ Живой экземпляр настроек главного окна. Пусто, пока форма его не создала. }
+function LiveAppSettings: TAppSettings;
 { Первый фиксированный том, A→Z. Без ini панели открываются на нём, не на диске exe. }
 function DefaultStartupDrive: string;
 { Настоящая сборка NT. Граница Windows 11 — 22000. }
@@ -190,7 +194,7 @@ implementation
 
 {$IFDEF MSWINDOWS}
 uses
-  Winapi.Windows, System.IOUtils;
+  Winapi.Windows, System.IOUtils, uMpvPlayer, uFileModel;
 {$ELSE}
 uses
   System.IOUtils;
@@ -204,6 +208,7 @@ var
   { True: основной ini без целого Main+Dock, bak тоже не восстановил файл.
     SaveSession и посев дока молчат. Явная правка снимает запрет после записи. }
   GSessionHold: Boolean;
+  GLiveAppSettings: TAppSettings;
 
 const
   DEFAULT_ZOOM = 100;
@@ -310,6 +315,11 @@ begin
   PreviewFill := False;
   WindowAnimate := True;
   PanelAnim := paNone;
+  MediaVolume := 100;
+  GLiveAppSettings := Self;
+  {$IFDEF MSWINDOWS}
+  RememberMediaVolume(1);
+  {$ENDIF}
   ShowNetworkButton := True;
   ShowHiddenFiles := False;
   ShowFolderSizes := True;
@@ -363,6 +373,8 @@ end;
 
 destructor TAppSettings.Destroy;
 begin
+  if GLiveAppSettings = Self then
+    GLiveAppSettings := nil;
   try
     if FPrefsLock <> nil then
       FlushPrefs;
@@ -374,13 +386,18 @@ begin
   inherited;
 end;
 
+function LiveAppSettings: TAppSettings;
+begin
+  Result := GLiveAppSettings;
+end;
+
 function DefaultStartupDrive: string;
 {$IFDEF MSWINDOWS}
 var
   Mask: DWORD;
   I: Integer;
   Root, Other: string;
-  Kind: UINT;
+  Kind: Cardinal;
 {$ENDIF}
 begin
   Result := 'C:\';
@@ -392,7 +409,11 @@ begin
     if (Mask and (1 shl I)) = 0 then
       Continue;
     Root := Char(Ord('A') + I) + ':\';
-    Kind := GetDriveType(PChar(Root));
+    if not DriveTypeCached(Root, Kind) then
+    begin
+      EnsureDriveTypeAsync(Root);
+      Continue;
+    end;
     if Kind = DRIVE_FIXED then
       Exit(Root);
     if (Other = '') and (Kind <> DRIVE_NO_ROOT_DIR) and (Kind <> DRIVE_UNKNOWN) then
@@ -702,6 +723,10 @@ begin
     AutoStart := StrToBoolDef(Ini.ReadString('Behavior', 'AutoStart', '0'), False);
     SingleInstance := StrToBoolDef(Ini.ReadString('Behavior', 'SingleInstance', '1'), True);
     PanelAnim := TPanelAnim(EnsureRange(Ini.ReadInteger('Behavior', 'PanelAnim', 0), 0, 4));
+    MediaVolume := EnsureRange(Ini.ReadInteger('Behavior', 'MediaVolume', 100), 0, 100);
+    {$IFDEF MSWINDOWS}
+    RememberMediaVolume(MediaVolume / 100);
+    {$ENDIF}
     if Ini.ValueExists('Update', 'Repo') then
       UpdateRepo := Trim(Ini.ReadString('Update', 'Repo', ''))
     else
@@ -1065,6 +1090,7 @@ type
     AutoStart: Boolean;
     SingleInstance: Boolean;
     PanelAnim: TPanelAnim;
+    MediaVolume: Integer;
     UpdateRepo: string;
     UpdateAuto: Boolean;
     UpdatePrerelease: Boolean;
@@ -1154,6 +1180,7 @@ begin
   Result.AutoStart := S.AutoStart;
   Result.SingleInstance := S.SingleInstance;
   Result.PanelAnim := S.PanelAnim;
+  Result.MediaVolume := S.MediaVolume;
   Result.UpdateRepo := S.UpdateRepo;
   Result.UpdateAuto := S.UpdateAuto;
   Result.UpdatePrerelease := S.UpdatePrerelease;
@@ -1208,6 +1235,7 @@ begin
       Ini.WriteString('Behavior', 'AutoStart', IniBoolStr(Snap.AutoStart));
       Ini.WriteString('Behavior', 'SingleInstance', IniBoolStr(Snap.SingleInstance));
       Ini.WriteInteger('Behavior', 'PanelAnim', Ord(Snap.PanelAnim));
+      Ini.WriteInteger('Behavior', 'MediaVolume', EnsureRange(Snap.MediaVolume, 0, 100));
       Ini.WriteString('Update', 'Repo', Snap.UpdateRepo);
       Ini.WriteString('Update', 'Auto', IniBoolStr(Snap.UpdateAuto));
       if Snap.UpdatePrerelease then

@@ -13,7 +13,7 @@ uses
   System.IOUtils,
   FMX.Types, FMX.Controls, FMX.Layouts, FMX.Objects, FMX.Graphics, FMX.StdCtrls,
   uThemeManager, uAppSettings, uFileModel
-  {$IFDEF MSWINDOWS}, Winapi.Windows,  Winapi.Messages, Winapi.ShlObj, Winapi.ActiveX{$ENDIF};
+  {$IFDEF MSWINDOWS}, Winapi.Windows, Winapi.Messages, Winapi.ShellAPI, Winapi.ShlObj, Winapi.ActiveX{$ENDIF};
 
 type
   TDriveClickEvent = procedure(Sender: TObject; const ARoot: string) of object;
@@ -80,6 +80,7 @@ type
     FShowNetwork: Boolean;
     FMask: DWORD;
     FNeedRebuild: Boolean;
+    FPlacesGen: Integer;
     FPopulated: Boolean;
     FReadyForFull: Boolean;
     FRevealPending: Boolean;
@@ -384,12 +385,25 @@ end;
 
 procedure TDriveTile.LoadShellIcon;
 var
-  Bmp: FMX.Graphics.TBitmap;
+  Bmp, Stock: FMX.Graphics.TBitmap;
 begin
+  if FInfo.Kind = dkNetHood then
+  begin
+    { Корень «Сети» через SHGetFileInfo при выключенной сети не возвращается. }
+    Stock := CachedStockIcon(SIID_MYNETWORK);
+    if Assigned(Stock) and (Stock.Width > 0) then
+      FIcon.Bitmap.Assign(Stock)
+    else
+      FIcon.Bitmap.SetSize(0, 0);
+    Exit;
+  end;
   Bmp := nil;
   try
-    if FInfo.Kind = dkNetwork then
+    if (FInfo.Kind = dkNetwork) or IsRemotePath(FInfo.Root) or IsUncPath(FInfo.Root) then
       GetNetworkDriveIconBitmap(Bmp, NetworkDriveConnected(FInfo.Root))
+    else if (FInfo.Kind <> dkDevice) and
+            ((FInfo.Kind = dkUnknown) or UiSkipNetworkTouch(FInfo.Root)) then
+      GetTypeIconBitmap('#dir', True, Bmp)
     else
       GetFileIconBitmap(FInfo.Root, True, Bmp);
     if Assigned(Bmp) and (Bmp.Width > 0) then
@@ -453,8 +467,15 @@ var
 begin
   if FInfo.Root = '' then
     Exit;
+  if (FInfo.Kind = dkNetHood) or (FInfo.Kind = dkDevice) then
+    Exit;
+  if AdoptDriveKind(FInfo) then
+  begin
+    ApplyTexts;
+    LoadShellIcon;
+  end;
   if IsRemotePath(FInfo.Root) or (FInfo.Kind = dkNetwork) or
-     UiSkipNetworkTouch(FInfo.Root) then
+     (FInfo.Kind = dkUnknown) or UiSkipNetworkTouch(FInfo.Root) then
   begin
     FTrack.Visible := False;
     if FUsage.Text <> '' then
@@ -1164,6 +1185,18 @@ end;
 
 procedure TDriveBar.TimerTick(Sender: TObject);
 begin
+  if PlacesGeneration <> FPlacesGen then
+  begin
+    FPlacesGen := PlacesGeneration;
+    FNeedRebuild := True;
+  end;
+  if FNeedRebuild then
+  begin
+    if Assigned(FTimer) then
+      FTimer.Interval := 8000;
+    RefreshUsage;
+    Exit;
+  end;
   if FSpaceIdx < FTiles.Count then
   begin
     FTiles[FSpaceIdx].Enrich;
@@ -1185,6 +1218,7 @@ procedure TDriveBar.WndProc(var Message: TMessage);
 begin
   if Message.Msg = WM_DEVICECHANGE then
   begin
+    ForgetMappedDriveLinks;
     FNeedRebuild := True;
     if Assigned(FTimer) then
     begin

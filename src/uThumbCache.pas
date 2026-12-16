@@ -56,6 +56,8 @@ type
     Stamp: TThumbStamp;
     NameHint: string;
     OnReady: TThumbReadyProc;
+    { Прогрів поза видимими. Новий Focus його знімає. }
+    Warm: Boolean;
   end;
 
   TThumbFocusSlot = record
@@ -81,6 +83,7 @@ type
     FBusy: Integer;
     FHtmlBusy: Integer;
     FQueued: Integer;
+    FHasWarm: Boolean;
     FEnabled: Boolean;
     FWorkersEnabled: Boolean;
     FMaxItems: Integer;
@@ -124,9 +127,17 @@ type
 
     function TryGet(const APath: string; out ABitmap: FMX.Graphics.TBitmap): Boolean;
     { Слот панели: видимые плитки сверху вниз. Общая очередь — объединение слотов.
-      Хвост, которого нет ни в одном слоте, снимается. Уже запущенный поток не останавливается. }
+      Видимые, которые ушли с экрана в той же локальной папке, остаются ниже.
+      Прогрев снимается. Сеть вне слота не остаётся. Уже запущенный поток не останавливается. }
     procedure Focus(AOwner: TObject; const APaths, ANameHints: TArray<string>;
       ASize: Integer);
+    { Ниже видимых и ниже того, что уже ушло с экрана. Не больше, чем передал вызывающий. }
+    procedure Warm(const APaths, ANameHints: TArray<string>; ASize: Integer);
+    procedure CancelWarm;
+    function IdleForWarm: Boolean;
+    function WarmRoom: Integer;
+    function ThumbCovered(const APath: string): Boolean;
+    function NeedsWarm(const APath, ANameHint: string): Boolean;
     procedure ReleaseFocus(AOwner: TObject);
     procedure RequestAsync(const APath: string; ASize: Integer; AOnReady: TThumbReadyProc;
       const ANameHint: string = '');
@@ -2578,6 +2589,7 @@ begin
   FBusy := 0;
   FHtmlBusy := 0;
   FQueued := 0;
+  FHasWarm := False;
   FEnabled := True;
   FWorkersEnabled := False;
   FMaxItems := 400;
@@ -2683,9 +2695,46 @@ begin
 end;
 
 procedure TThumbCache.EvictLocked;
+var
+  Pinned: TDictionary<string, Boolean>;
+  Slot: TThumbFocusSlot;
+  I, N: Integer;
+  Path: string;
 begin
-  while (FMaxItems > 0) and (FCache.Count > FMaxItems) and (FOrder.Count > 0) do
-    RemoveCachedLocked(FOrder[0]);
+  if (FMaxItems <= 0) or (FCache.Count <= FMaxItems) or (FOrder.Count = 0) then
+    Exit;
+  { Видимі слотів не викидати: інакше прогрів затирає кадри, які вже на екрані. }
+  Pinned := TDictionary<string, Boolean>.Create;
+  try
+    if FSlotOrder <> nil then
+      for N := 0 to FSlotOrder.Count - 1 do
+        if (FSlots <> nil) and FSlots.TryGetValue(FSlotOrder[N], Slot) then
+          for I := 0 to High(Slot.Paths) do
+          begin
+            Path := Slot.Paths[I];
+            if Path <> '' then
+            begin
+              Pinned.AddOrSetValue(Path, True);
+              { Після перейменування кадр лежить за аліасом, не за шляхом слота. }
+              Path := ResolveAliasLocked(Path);
+              if Path <> '' then
+                Pinned.AddOrSetValue(Path, True);
+            end;
+          end;
+    I := 0;
+    while (FCache.Count > FMaxItems) and (I < FOrder.Count) do
+    begin
+      Path := FOrder[I];
+      if Pinned.ContainsKey(Path) then
+        Inc(I)
+      else if not FCache.ContainsKey(Path) then
+        FOrder.Delete(I)
+      else
+        RemoveCachedLocked(Path);
+    end;
+  finally
+    Pinned.Free;
+  end;
 end;
 
 procedure TThumbCache.Configure(AEnabled: Boolean; AMaxItems: Integer);
@@ -4759,14 +4808,36 @@ var
   Remote: TDictionary<string, Boolean>;
   Emitted: TDictionary<string, Boolean>;
   Foreign: TList<TThumbJob>;
+  Held: TList<TThumbJob>;
+  Folders: TDictionary<string, Boolean>;
   Slot: TThumbFocusSlot;
   Job: TThumbJob;
   Item: TCachedThumb;
   St, Cached: TThumbStamp;
   Owner: TObject;
-  Path: string;
+  Path, Dir: string;
   S, I: Integer;
   Got: Boolean;
+
+  procedure TakeQueue(Q: TQueue<TThumbJob>);
+  begin
+    if Q = nil then
+      Exit;
+    while Q.Count > 0 do
+    begin
+      Job := Q.Dequeue;
+      if Assigned(Job.OnReady) then
+        Foreign.Add(Job)
+      else if Job.Warm then
+        FPending.Remove(Job.Path)
+      else
+      begin
+        FPending.Remove(Job.Path);
+        Held.Add(Job);
+      end;
+    end;
+  end;
+
 begin
   if FShuttingDown or not FEnabled or not FWorkersEnabled then
     Exit;
@@ -4810,26 +4881,29 @@ begin
 
     Emitted := TDictionary<string, Boolean>.Create;
     Foreign := TList<TThumbJob>.Create;
+    Held := TList<TThumbJob>.Create;
+    Folders := TDictionary<string, Boolean>.Create;
     try
+      for S := 0 to Slots.Count - 1 do
+      begin
+        Slot := Slots[S];
+        for I := 0 to High(Slot.Paths) do
+        begin
+          Path := Slot.Paths[I];
+          if (Path = '') or IsRemotePath(Path) then
+            Continue;
+          Dir := LowerCase(ExcludeTrailingPathDelimiter(ExtractFileDir(Path)));
+          if Dir <> '' then
+            Folders.AddOrSetValue(Dir, True);
+        end;
+      end;
+
       FLock.Enter;
       try
-        while FWait.Count > 0 do
-        begin
-          Job := FWait.Dequeue;
-          if Assigned(Job.OnReady) then
-            { Диалоги конфликта и прогресса. Это не плитка панели. }
-            Foreign.Add(Job)
-          else
-            FPending.Remove(Job.Path);
-        end;
-        while FHtmlWait.Count > 0 do
-        begin
-          Job := FHtmlWait.Dequeue;
-          if Assigned(Job.OnReady) then
-            Foreign.Add(Job)
-          else
-            FPending.Remove(Job.Path);
-        end;
+        { Диалоги конфликта и прогресса. Это не плитка панели. }
+        TakeQueue(FWait);
+        TakeQueue(FHtmlWait);
+        FHasWarm := False;
 
         for S := 0 to Slots.Count - 1 do
         begin
@@ -4880,12 +4954,32 @@ begin
 
         for I := 0 to Foreign.Count - 1 do
           EnqueueJobLocked(Foreign[I]);
+
+        { Локальные, что уже были в очереди и вышли из кадра: ниже видимых.
+          Сеть и прогрев сюда не попадают. Другая папка — переход, её снимаем. }
+        for I := 0 to Held.Count - 1 do
+        begin
+          Job := Held[I];
+          if (Job.Path = '') or Emitted.ContainsKey(Job.Path) or
+             IsRemotePath(Job.Path) then
+            Continue;
+          Dir := LowerCase(ExcludeTrailingPathDelimiter(ExtractFileDir(Job.Path)));
+          if not Folders.ContainsKey(Dir) then
+            Continue;
+          if FPending.ContainsKey(Job.Path) then
+            Continue;
+          Job.Warm := False;
+          FPending.Add(Job.Path, True);
+          EnqueueJobLocked(Job);
+        end;
       finally
         FLock.Leave;
       end;
     finally
       Emitted.Free;
       Foreign.Free;
+      Held.Free;
+      Folders.Free;
     end;
   finally
     Slots.Free;
@@ -4926,6 +5020,151 @@ begin
     FLock.Leave;
   end;
   RebuildFromSlots(nil);
+end;
+
+function TThumbCache.ThumbCovered(const APath: string): Boolean;
+begin
+  Result := False;
+  if (APath = '') or FShuttingDown then
+    Exit;
+  FLock.Enter;
+  try
+    Result := FPending.ContainsKey(APath) or FCache.ContainsKey(APath) or
+      FNoThumb.ContainsKey(APath);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TThumbCache.NeedsWarm(const APath, ANameHint: string): Boolean;
+begin
+  Result := (APath <> '') and not ThumbCovered(APath) and
+    not IsRemotePath(APath) and CanCacheFile(APath, ANameHint);
+end;
+
+function TThumbCache.WarmRoom: Integer;
+begin
+  FLock.Enter;
+  try
+    Result := FMaxItems - FCache.Count - FPending.Count;
+    if Result < 0 then
+      Result := 0;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TThumbCache.IdleForWarm: Boolean;
+begin
+  FLock.Enter;
+  try
+    Result := (not FShuttingDown) and FEnabled and FWorkersEnabled and
+      (FBusy = 0) and (FHtmlBusy = 0) and (FQueued = 0) and
+      (FWait.Count = 0) and (FHtmlWait.Count = 0);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TThumbCache.Warm(const APaths, ANameHints: TArray<string>; ASize: Integer);
+var
+  I: Integer;
+  Path, Hint: string;
+  Job: TThumbJob;
+  St: TThumbStamp;
+  Added, Full: Boolean;
+begin
+  if FShuttingDown or not FEnabled or not FWorkersEnabled then
+    Exit;
+  Added := False;
+  Full := False;
+  for I := 0 to High(APaths) do
+  begin
+    Path := APaths[I];
+    if (Path = '') or IsRemotePath(Path) then
+      Continue;
+    if I <= High(ANameHints) then
+      Hint := ANameHints[I]
+    else
+      Hint := '';
+    if not CanCacheFile(Path, Hint) then
+      Continue;
+    if ThumbCovered(Path) then
+      Continue;
+    if not ReadStamp(Path, St) then
+      Continue;
+
+    FLock.Enter;
+    try
+      if FCache.Count + FPending.Count >= FMaxItems then
+        Full := True
+      else if not (FShuttingDown or FPending.ContainsKey(Path) or
+         FCache.ContainsKey(Path) or FNoThumb.ContainsKey(Path)) then
+      begin
+        Job := Default(TThumbJob);
+        Job.Path := Path;
+        Job.Size := ASize;
+        if Job.Size < 1 then
+          Job.Size := 256;
+        Job.Stamp := St;
+        Job.NameHint := Hint;
+        Job.Warm := True;
+        FPending.Add(Path, True);
+        EnqueueJobLocked(Job);
+        FHasWarm := True;
+        Added := True;
+      end;
+    finally
+      FLock.Leave;
+    end;
+    if Full then
+      Break;
+  end;
+  if Added then
+    PumpJobs;
+end;
+
+procedure TThumbCache.CancelWarm;
+var
+  Kept: TList<TThumbJob>;
+
+  procedure Strip(Q: TQueue<TThumbJob>);
+  var
+    Job: TThumbJob;
+  begin
+    if Q = nil then
+      Exit;
+    Kept.Clear;
+    while Q.Count > 0 do
+    begin
+      Job := Q.Dequeue;
+      if Job.Warm and not Assigned(Job.OnReady) then
+        FPending.Remove(Job.Path)
+      else
+        Kept.Add(Job);
+    end;
+    for Job in Kept do
+      Q.Enqueue(Job);
+  end;
+
+begin
+  if FShuttingDown or not FHasWarm then
+    Exit;
+  Kept := TList<TThumbJob>.Create;
+  try
+    FLock.Enter;
+    try
+      if not FHasWarm then
+        Exit;
+      Strip(FWait);
+      Strip(FHtmlWait);
+      FHasWarm := False;
+    finally
+      FLock.Leave;
+    end;
+  finally
+    Kept.Free;
+  end;
 end;
 
 procedure TThumbCache.RequestAsync(const APath: string; ASize: Integer;
@@ -4974,6 +5213,7 @@ begin
     end;
 
     FPending.Add(APath, True);
+    Job := Default(TThumbJob);
     Job.Path := APath;
     Job.Size := ASize;
     Job.Stamp := Current;

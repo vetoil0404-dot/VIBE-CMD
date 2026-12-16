@@ -127,7 +127,8 @@ procedure ClearTabDrag;
 implementation
 
 uses
-  System.Math, FMX.Controls.Presentation, FMX.TextLayout, UCoreEngine, uFileModel;
+  System.Math, FMX.Controls.Presentation, FMX.TextLayout, UCoreEngine, uFileModel
+  {$IFDEF MSWINDOWS}, Winapi.ShellAPI{$ENDIF};
 
 const
   TAB_WIDTH = 156;
@@ -1118,7 +1119,7 @@ var
   TabRect, CloseBtn: TRectangle;
   Lbl, CloseLbl: TLabel;
   IconImg: TImage;
-  IconBmp: FMX.Graphics.TBitmap;
+  IconBmp, Stock: FMX.Graphics.TBitmap;
   ShowClose: Boolean;
 begin
   while FTabsLayout.ControlsCount > 0 do
@@ -1248,10 +1249,18 @@ begin
       IconImg.HitTest := False;
       IconBmp := nil;
       try
-        if IsVibeNetworkRoot(FIconPaths[I]) or
+        if IsVibeNetworkRoot(FIconPaths[I]) or IsVibeNetworkPath(FIconPaths[I]) or
            SameText(FIconPaths[I], NetworkFolderPath) then
-          GetFileIconBitmap(NetworkFolderPath, True, IconBmp)
-        else if IsRemotePath(FIconPaths[I]) then
+        begin
+          Stock := CachedStockIcon(SIID_MYNETWORK);
+          if Assigned(Stock) and (Stock.Width > 0) then
+          begin
+            IconBmp := FMX.Graphics.TBitmap.Create;
+            IconBmp.Assign(Stock);
+          end;
+        end
+        else if IsRemotePath(FIconPaths[I]) or IsUncPath(FIconPaths[I]) or
+                UiSkipNetworkTouch(FIconPaths[I]) then
         begin
           if IsDriveRoot(FIconPaths[I]) then
             GetNetworkDriveIconBitmap(IconBmp, NetworkDriveConnected(FIconPaths[I]))

@@ -22,13 +22,17 @@ function BuildWavePeaks(const APath: string; ACount: Integer): TArray<Single>;
 function ExportMediaClip(const ASrc, ADst: string; AStart, AEnd: Double;
   AVideo: Boolean; out AError: string): Boolean;
 function ExportVideoFrame(const ASrc, ADst: string; ASeconds: Double;
-  AQuality: Integer; out AError: string): Boolean;
+  AQuality: Integer; out AError: string): Boolean; overload;
+function ExportVideoFrame(const ASrc, ADst: string; ASeconds: Double;
+  AQuality: Integer; const AVf: string; out AError: string): Boolean; overload;
 function ExportAudioOnly(const ASrc, ADst: string; AStart, AEnd: Double;
   ABitrate: Integer; out AError: string): Boolean;
 function ExportClipCopy(const ASrc, ADst: string; AStart, AEnd: Double;
   out AError: string): Boolean;
 function ExportClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
-  ACrf: Integer; out AError: string): Boolean;
+  ACrf: Integer; out AError: string): Boolean; overload;
+function ExportClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
+  ACrf: Integer; const AVf: string; out AError: string): Boolean; overload;
 function FindFfmpeg: string;
 
 type
@@ -1478,8 +1482,14 @@ end;
 
 function ExportVideoFrame(const ASrc, ADst: string; ASeconds: Double;
   AQuality: Integer; out AError: string): Boolean;
+begin
+  Result := ExportVideoFrame(ASrc, ADst, ASeconds, AQuality, '', AError);
+end;
+
+function ExportVideoFrame(const ASrc, ADst: string; ASeconds: Double;
+  AQuality: Integer; const AVf: string; out AError: string): Boolean;
 var
-  Exe, Params, Ext, Qs: string;
+  Exe, Params, Ext, Qs, Vf: string;
   QScale: Integer;
 begin
   Result := False;
@@ -1516,9 +1526,12 @@ begin
     Qs := Format(' -c:v libwebp -quality %d', [AQuality])
   else
     Qs := '';
+  Vf := '';
+  if AVf <> '' then
+    Vf := '-vf "' + AVf + '" ';
   Params := Format(
-    '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" -frames:v 1%s "%s"',
-    [FfNum(ASeconds), ASrc, Qs, ADst]);
+    '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" %s-frames:v 1%s "%s"',
+    [FfNum(ASeconds), ASrc, Vf, Qs, ADst]);
   Result := RunHidden(Exe, Params) and FileExists(ADst) and (TFile.GetSize(ADst) > 32);
   if not Result then
     AError := L('meta.framefail');
@@ -1626,8 +1639,14 @@ end;
 
 function ExportClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
   ACrf: Integer; out AError: string): Boolean;
+begin
+  Result := ExportClipEncode(ASrc, ADst, AStart, AEnd, ACrf, '', AError);
+end;
+
+function ExportClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
+  ACrf: Integer; const AVf: string; out AError: string): Boolean;
 var
-  Exe, Params, Ext, VCodec: string;
+  Exe, Params, Ext, VCodec, Vf: string;
   Dur: Double;
 begin
   Result := False;
@@ -1665,9 +1684,18 @@ begin
     TFile.Delete(ADst);
   except
   end;
+  Vf := '';
+  if AVf <> '' then
+  begin
+    if Pos('scale=', AVf) = 0 then
+      Vf := AVf + ',scale=trunc(iw/2)*2:trunc(ih/2)*2'
+    else
+      Vf := AVf;
+    Vf := '-vf "' + Vf + '" ';
+  end;
   Params := Format(
-    '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" -t %s %s "%s"',
-    [FfNum(Max(0, AStart)), ASrc, FfNum(Dur), VCodec, ADst]);
+    '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" -t %s %s%s "%s"',
+    [FfNum(Max(0, AStart)), ASrc, FfNum(Dur), Vf, VCodec, ADst]);
   Result := RunHidden(Exe, Params) and FileExists(ADst) and (TFile.GetSize(ADst) > 0);
   if not Result then
     AError := L('meta.encodefail');

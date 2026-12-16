@@ -337,6 +337,9 @@ begin
   FBusyPaint.BringToFront;
   if Assigned(FIcon) then
     FIcon.Visible := False;
+  { Кружок по центру. Подпись «Сохранить» под ним не оставляем. }
+  if Assigned(FCaption) then
+    FCaption.Visible := False;
   if FBusyTimer = nil then
   begin
     FBusyTimer := TTimer.Create(Self);
@@ -361,6 +364,8 @@ begin
     FBusyPaint.Visible := False;
   if Assigned(FIcon) then
     FIcon.Visible := True;
+  if Assigned(FCaption) then
+    FCaption.Visible := True;
   ApplyVisual;
 end;
 

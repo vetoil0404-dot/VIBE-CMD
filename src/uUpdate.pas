@@ -4,6 +4,7 @@ unit uUpdate;
   Проверка релиза GitHub и замена exe.
   Рядом с exe в архиве может лежать папка lang: помощник
   копирует её файлы с заменой и не удаляет лишние.
+  ArmLangFetch — отдельный тихий добор только lang. Exe не трогает.
   Адрес репозитория лежит в настройках. Токен не хранится.
   Помощник ждёт выход процесса: иначе новый экземпляр
   прилипает к старому окну и оба закрываются.
@@ -17,6 +18,9 @@ uses
 procedure ArmAutoUpdate(AOwner: TCommonCustomForm; ASettings: TAppSettings);
 procedure CheckUpdatesNow(AOwner: TCommonCustomForm; ASettings: TAppSettings);
 procedure StopUpdate;
+{ Фон: если рядом с exe нет lang\*.ini, взять lang из того же архива релиза.
+  Ошибку сети и архив без lang не показывает. Программу не заменяет. }
+procedure ArmLangFetch(ASettings: TAppSettings);
 
 implementation
 
@@ -151,6 +155,8 @@ type
 var
   GAlive: Integer;
   GCheckBusy: Integer;
+  GLangBusy: Integer;
+  GLangEpoch: Integer;
   GManualWait: Integer;
   GAutoQueued: Integer;
   GEpoch: Integer;
@@ -259,7 +265,7 @@ var
   Info: PVSFixedFileInfo;
   Len: UINT;
 begin
-  Result := '1.0.3';
+  Result := '1.0.4';
   Sz := GetFileVersionInfoSize(PChar(ParamStr(0)), Dummy);
   if Sz = 0 then
     Exit;
@@ -902,7 +908,7 @@ begin
 end;
 
 function FetchRelease(const AOwner, AName, AMask, ASkip: string; APre: Boolean;
-  AInfo: TRelease): TCheckKind;
+  AInfo: TRelease; ALatest: Boolean = False): TCheckKind;
 type
   TCand = record
     Tag, Title, Body, Published: string;
@@ -1026,6 +1032,24 @@ begin
     Root.Free;
   end;
   SortCands;
+  { Тихий добор lang: самый новый релиз канала, даже если exe уже этой версии.
+    Список пропуска и сравнение с текущей версией остаются у обычной проверки. }
+  if ALatest then
+  begin
+    if Length(Cands) = 0 then
+      Exit(ckFail);
+    if Cands[0].AssetUrl = '' then
+      Exit(ckNoFile);
+    AInfo.Tag := Cands[0].Tag;
+    AInfo.Title := Cands[0].Title;
+    AInfo.Body := Cands[0].Body;
+    AInfo.Published := Cands[0].Published;
+    AInfo.AssetName := Cands[0].AssetName;
+    AInfo.AssetUrl := Cands[0].AssetUrl;
+    AInfo.ShaUrl := Cands[0].ShaUrl;
+    AInfo.AssetSize := Cands[0].AssetSize;
+    Exit(ckNewer);
+  end;
   SawGap := False;
   for I := 0 to High(Cands) do
   begin
@@ -1280,6 +1304,7 @@ var
 begin
   TInterlocked.Exchange(GAlive, 0);
   TInterlocked.Increment(GEpoch);
+  TInterlocked.Increment(GLangEpoch);
   F := GOffer;
   GOffer := nil;
   if F <> nil then
@@ -1288,6 +1313,225 @@ begin
   GToast := nil;
   if T <> nil then
     T.Free;
+end;
+
+function LangFetchRoot: string;
+begin
+  Result := System.IOUtils.TPath.Combine(System.IOUtils.TPath.GetTempPath, 'VibeCmd');
+  Result := System.IOUtils.TPath.Combine(Result, 'langfetch');
+  if not TDirectory.Exists(Result) then
+    TDirectory.CreateDirectory(Result);
+end;
+
+function CopyLangFiles(const ASrc: string; AEpoch: Integer): Boolean;
+var
+  SR: TSearchRec;
+  Dst, Name, FromPath, ToPath, DstRoot: string;
+  Code, N: Integer;
+begin
+  Result := False;
+  if TInterlocked.CompareExchange(GLangEpoch, 0, 0) <> AEpoch then
+    Exit;
+  if LangFilesPresent then
+    Exit;
+  Dst := System.IOUtils.TPath.Combine(ExtractFilePath(ParamStr(0)), 'lang');
+  DstRoot := IncludeTrailingPathDelimiter(System.IOUtils.TPath.GetFullPath(Dst));
+  if SameText(IncludeTrailingPathDelimiter(System.IOUtils.TPath.GetFullPath(ASrc)),
+    DstRoot) then
+    Exit;
+  TDirectory.CreateDirectory(Dst);
+  N := 0;
+  Code := FindFirst(System.IOUtils.TPath.Combine(ASrc, '*'), faAnyFile, SR);
+  if Code <> 0 then
+    Exit;
+  try
+    while Code = 0 do
+    begin
+      if (SR.Attr and faDirectory) = 0 then
+      begin
+        Name := SR.Name;
+        if (Name <> '') and (Name <> '.') and (Name <> '..') and
+           (Pos('\', Name) = 0) and (Pos('/', Name) = 0) and (Pos(':', Name) = 0) then
+        begin
+          FromPath := System.IOUtils.TPath.Combine(ASrc, Name);
+          ToPath := System.IOUtils.TPath.GetFullPath(
+            System.IOUtils.TPath.Combine(Dst, Name));
+          if StartsText(DstRoot, ToPath) then
+          begin
+            TFile.Copy(FromPath, ToPath, True);
+            Inc(N);
+          end;
+        end;
+      end;
+      if TInterlocked.CompareExchange(GLangEpoch, 0, 0) <> AEpoch then
+        Break;
+      Code := FindNext(SR);
+    end;
+  finally
+    System.SysUtils.FindClose(SR);
+  end;
+  Result := N > 0;
+end;
+
+procedure QuietLang(const AOwner, AName, AMask: string; APre: Boolean;
+  AEpoch: Integer);
+var
+  Info: TRelease;
+  Kind: TCheckKind;
+  Root, Part, Final, ShaPath, Unpack, ExePath, LangSrc: string;
+  Status: Integer;
+  CL, Got: Int64;
+  Job: TDownJob;
+  Copied: Boolean;
+begin
+  Info := nil;
+  Job := nil;
+  Unpack := '';
+  Final := '';
+  Part := '';
+  try
+    try
+      if TInterlocked.CompareExchange(GLangEpoch, 0, 0) <> AEpoch then
+        Exit;
+      if LangFilesPresent then
+        Exit;
+      Info := TRelease.Create;
+      try
+        Kind := FetchRelease(AOwner, AName, AMask, '', APre, Info, True);
+      except
+        Kind := ckFail;
+      end;
+      if (Kind <> ckNewer) or (Info.AssetUrl = '') or
+         (Info.AssetSize > MAX_UPDATE_BYTES) then
+        Exit;
+      if TInterlocked.CompareExchange(GLangEpoch, 0, 0) <> AEpoch then
+        Exit;
+      if LangFilesPresent then
+        Exit;
+      Root := LangFetchRoot;
+      Final := System.IOUtils.TPath.Combine(Root,
+        IntToStr(AEpoch) + '-' + SafeName(Info.AssetName));
+      Part := Final + '.part';
+      TryDelete(Part);
+      Job := TDownJob.Create;
+      Job.Epoch := TInterlocked.CompareExchange(GEpoch, 0, 0);
+      Job.Client := THTTPClient.Create;
+      Job.Client.ConnectionTimeout := 8000;
+      Job.Client.ResponseTimeout := 600000;
+      Job.Client.HandleRedirects := True;
+      Job.Client.MaxRedirects := 5;
+      Job.Client.UserAgent := 'VibeCmd';
+      if not Job.Download(Info.AssetUrl, Part, MAX_UPDATE_BYTES, False, Status, CL) then
+        Exit;
+      Got := FileLen(Part);
+      if not SizeMatches(Got, CL, Info.AssetSize) then
+      begin
+        TryDelete(Part);
+        Exit;
+      end;
+      TryDelete(Final);
+      TFile.Move(Part, Final);
+      Part := '';
+      if Info.ShaUrl <> '' then
+      begin
+        ShaPath := Final + '.sha256';
+        if not Job.Download(Info.ShaUrl, ShaPath, 65536, False, Status, CL) or
+           not HashOk(Final, ShaPath) then
+        begin
+          TryDelete(ShaPath);
+          TryDelete(Final);
+          Final := '';
+          Exit;
+        end;
+        TryDelete(ShaPath);
+      end;
+      if not HasSig(Final, $50, $4B) then
+      begin
+        TryDelete(Final);
+        Final := '';
+        Exit;
+      end;
+      if (TInterlocked.CompareExchange(GLangEpoch, 0, 0) <> AEpoch) or
+         LangFilesPresent then
+        Exit;
+      Unpack := System.IOUtils.TPath.Combine(Root, 'unpack-' + IntToStr(AEpoch));
+      WipeDir(Unpack);
+      if not ExtractSafe(Final, Unpack) then
+        Exit;
+      ExePath := FindInnerExe(Unpack);
+      LangSrc := '';
+      if ExePath <> '' then
+        LangSrc := LangBesideExe(ExePath);
+      if LangSrc = '' then
+        Exit;
+      Copied := CopyLangFiles(LangSrc, AEpoch);
+      if not Copied then
+        Exit;
+    except
+    end;
+  finally
+    if Job <> nil then
+    begin
+      if Job.Client <> nil then
+        Job.Client.Free;
+      Job.Free;
+    end;
+    Info.Free;
+    TryDelete(Part);
+    TryDelete(Final);
+    if Unpack <> '' then
+      WipeDir(Unpack);
+    if (TInterlocked.CompareExchange(GLangEpoch, 0, 0) = AEpoch) and
+       LangFilesPresent then
+    begin
+      TThread.Queue(nil,
+        procedure
+        begin
+          if TInterlocked.CompareExchange(GLangEpoch, 0, 0) <> AEpoch then
+            Exit;
+          if not LangFilesPresent then
+            Exit;
+          SetLanguage(CurrentLanguage);
+        end);
+    end;
+  end;
+end;
+
+procedure ArmLangFetch(ASettings: TAppSettings);
+var
+  Repo, Owner, Name, Mask: string;
+  Pre: Boolean;
+  Epoch: Integer;
+begin
+  if LangFilesPresent or (ASettings = nil) then
+    Exit;
+  if TInterlocked.CompareExchange(GLangBusy, 1, 0) <> 0 then
+    Exit;
+  Repo := Trim(ASettings.UpdateRepo);
+  Pre := ASettings.UpdatePrerelease;
+  if SizeOf(Pointer) = 8 then
+    Mask := '*x64*.zip'
+  else
+    Mask := '*x86*.zip';
+  Epoch := TInterlocked.CompareExchange(GLangEpoch, 0, 0);
+  if (Repo = '') or not NormalizeRepo(Repo, Owner, Name) then
+  begin
+    TInterlocked.Exchange(GLangBusy, 0);
+    Exit;
+  end;
+  try
+    TThread.CreateAnonymousThread(
+      procedure
+      begin
+        try
+          QuietLang(Owner, Name, Mask, Pre, Epoch);
+        finally
+          TInterlocked.Exchange(GLangBusy, 0);
+        end;
+      end).Start;
+  except
+    TInterlocked.Exchange(GLangBusy, 0);
+  end;
 end;
 
 function TDownJob.Stopped: Boolean;

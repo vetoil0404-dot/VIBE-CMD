@@ -322,10 +322,45 @@ type
     FOnDiskChanged: TNotifyEvent;
     FMediaBar: TLayout;
     FBtnPlay: TFluentButton;
+    FBtnVolume: TFluentButton;
+    FBtnVidEdit: TFluentButton;
     FTimeText: TText;
     FSeekBox: TPaintBox;
     FBtnSaveClip: TFluentButton;
     FBtnSaveFrame: TFluentButton;
+    FVolPop: TRectangle;
+    FVolTrack: TPaintBox;
+    FVolShade: TRectangle;
+    FVolOpen: Boolean;
+    FVolDrag: Boolean;
+    FUiVol: Single;
+    FTrimTip: Integer;
+    FTrimTipBox: TPaintBox;
+    FTrimTipHost: TRectangle;
+    FTrimTipText: TText;
+    FVidTools: TLayout;
+    FVidRatio: TLayout;
+    FVidToolRow: TLayout;
+    FBtnVCrop: TFluentButton;
+    FBtnVFlipH: TFluentButton;
+    FBtnVFlipV: TFluentButton;
+    FBtnVRot: TFluentButton;
+    FBtnVReset: TFluentButton;
+    FBtnVApply: TFluentButton;
+    FVidRatioBtns: array[0..8] of TFluentButton;
+    FVidEdit: Boolean;
+    FVidOps: TArray<TImgOp>;
+    FVidCropping: Boolean;
+    FVidCropNorm: TRectF;
+    FVidCropDrag: Integer;
+    FVidCropLast: TPointF;
+    FVidCropRatio: Integer;
+    FVidBack: TRectangle;
+    FVidStill: TImage;
+    FVidFrame: TBitmap;
+    FVidCropPaint: TPaintBox;
+    FVidStillMs: Cardinal;
+    FVidStillPos: Double;
     FWaveBox: TPaintBox;
     FIsAudio: Boolean;
     FIsVideo: Boolean;
@@ -700,7 +735,59 @@ type
     procedure SeekMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
     procedure SeekMouseUp(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Single);
+    procedure SeekMouseLeave(Sender: TObject);
+    procedure UpdateTrimTip(ABox: TPaintBox; X: Single; ALeave: Boolean);
+    procedure PlaceTrimTip;
     procedure UpdateMediaHud;
+    procedure UpdateVolIcon;
+    procedure SetUiVolume(ALevel: Single);
+    procedure VolumeClick(Sender: TObject);
+    procedure VolumeWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer;
+      var Handled: Boolean);
+    procedure StoreMediaVolume;
+    procedure CloseMediaVolume;
+    procedure PlaceVolPop;
+    procedure VolShadeDown(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Single);
+    procedure VolTrackDown(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Single);
+    procedure VolTrackMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+    procedure VolTrackUp(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Single);
+    procedure VolTrackPaint(Sender: TObject; Canvas: TCanvas);
+    procedure WatchVolClick;
+    function CtrlScreenRect(ACtrl: TControl): TRectF;
+    procedure VidEditClick(Sender: TObject);
+    procedure LeaveVidEdit;
+    procedure RestoreMediaBarButtons;
+    procedure VidCropClick(Sender: TObject);
+    procedure VidFlipClick(Sender: TObject);
+    procedure VidRotClick(Sender: TObject);
+    procedure VidResetClick(Sender: TObject);
+    procedure VidApplyClick(Sender: TObject);
+    procedure VidRatioClick(Sender: TObject);
+    procedure CancelVidCrop;
+    procedure LayoutVidTools;
+    function VideoFilterText: string;
+    function VidWorkOn: Boolean;
+    procedure HideVidWork;
+    procedure PlaceVidWork;
+    procedure ClearVidFrame;
+    function EnsureVidFrame: Boolean;
+    procedure RefreshVidWork(AForce: Boolean);
+    procedure VidCropPaint(Sender: TObject; Canvas: TCanvas);
+    procedure VidCropDbl(Sender: TObject);
+    procedure VidCropDown(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Single);
+    procedure VidCropMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+    procedure VidCropUp(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Single);
+    function VidCropHit(X, Y: Single): Integer;
+    function VidPictureRect: TRectF;
+    procedure PushVidRot;
+    procedure PushVidFlip(AVertical: Boolean);
+    procedure PushVidCrop(const ANorm: TRectF);
+    procedure ApplyVidCropRatio;
     function XToMediaTime(X, AWidth: Single): Double;
     function MediaTimeToX(ABox: TPaintBox; ATime: Double): Single;
     function BarTimeAt(ABox: TPaintBox; X: Single): Double;
@@ -785,18 +872,63 @@ uses
   {$IFDEF MSWINDOWS}, Winapi.ShLwApi, SHDocVw, Winapi.EdgeUtils{$ENDIF};
 
 const
-  MediaPlayW = 96;
+  MediaPlayW = 76;
   MediaTimeW = 108;
+  MediaVolW = 36;
+  MediaEditW = 36;
   MediaFrameW = 36;
-  MediaSaveW = 128;
+  MediaSaveW = 104;
   MediaSeekMin = 96;
+
+function RenderOps(ASrc: TBitmap; const AOps: TArray<TImgOp>): TBitmap; forward;
 
 function MediaChromeMinWidth: Single;
 begin
-  { Старт 96 и поля 2+2, время 108, ползунок не уже 96,
-    кадр 36 и поля 4+2, сохранить 128 и поля 8+2. }
-  Result := (MediaPlayW + 4) + MediaTimeW + MediaSeekMin +
-    (MediaFrameW + 6) + (MediaSaveW + 10);
+  { Старт 76 и поля 2+2, звук 36 и поля 2+2, время 108, ползунок не уже 96,
+    правка 36 и поля 2+2, кадр 36 и поля 4+2, сохранить 104 и поля 8+2. }
+  Result := (MediaPlayW + 4) + (MediaVolW + 4) + MediaTimeW + MediaSeekMin +
+    (MediaEditW + 4) + (MediaFrameW + 6) + (MediaSaveW + 10);
+end;
+
+procedure TightenMediaCaption(ABtn: TFluentButton);
+
+  procedure Walk(AParent: TFmxObject);
+  var
+    I: Integer;
+    C: TFmxObject;
+    Tx: TText;
+  begin
+    if AParent = nil then
+      Exit;
+    for I := 0 to AParent.ChildrenCount - 1 do
+    begin
+      C := AParent.Children[I];
+      if C is TText then
+      begin
+        Tx := TText(C);
+        if (Tx.Font.Family = FluentIconFamily) or
+           (Tx.TextSettings.Font.Family = FluentIconFamily) then
+        begin
+          if Tx.Align = TAlignLayout.Left then
+          begin
+            Tx.Width := 18;
+            Tx.Margins.Rect := TRectF.Create(4, 0, 0, 0);
+          end;
+        end
+        else
+        begin
+          Tx.Margins.Rect := TRectF.Create(2, 0, 4, 0);
+          Tx.TextSettings.Trimming := TTextTrimming.Character;
+          Tx.WordWrap := False;
+        end;
+      end;
+      Walk(C);
+    end;
+  end;
+
+begin
+  if ABtn <> nil then
+    Walk(ABtn);
 end;
 
 function LBreak(const AKey: string): string;
@@ -1007,6 +1139,8 @@ begin
   FCropGrid := True;
   FSizeLocked := True;
   FCropDragId := -1;
+  FVidCropDrag := -1;
+  FUiVol := 1;
   FIcoFrames := TObjectList<TBitmap>.Create(True);
   FImgPan := TPointF.Zero;
   FImgPanning := False;
@@ -1066,6 +1200,7 @@ begin
     FBuildJob := nil;
   end;
   FreeAndNil(FImgOriginal);
+  FreeAndNil(FVidFrame);
   FreeAndNil(FPdf);
   ClearPreview;
   if Assigned(FFontVScroll) then
@@ -1466,15 +1601,81 @@ begin
   FWaveBox.OnMouseDown := SeekMouseDown;
   FWaveBox.OnMouseMove := SeekMouseMove;
   FWaveBox.OnMouseUp := SeekMouseUp;
+  FWaveBox.OnMouseLeave := SeekMouseLeave;
+
+  FVidBack := TRectangle.Create(Self);
+  FVidBack.Parent := FBody;
+  FVidBack.Align := TAlignLayout.None;
+  FVidBack.HitTest := False;
+  FVidBack.Visible := False;
+  FVidBack.Stroke.Kind := TBrushKind.None;
+  FVidBack.Fill.Color := TAlphaColors.Black;
+  FVidStill := TImage.Create(Self);
+  FVidStill.Parent := FBody;
+  FVidStill.Align := TAlignLayout.None;
+  FVidStill.HitTest := False;
+  FVidStill.Visible := False;
+  FVidStill.WrapMode := TImageWrapMode.Stretch;
+  FVidCropPaint := TPaintBox.Create(Self);
+  FVidCropPaint.Parent := FBody;
+  FVidCropPaint.Align := TAlignLayout.None;
+  FVidCropPaint.Visible := False;
+  FVidCropPaint.HitTest := True;
+  FVidCropPaint.OnPaint := VidCropPaint;
+  FVidCropPaint.OnDblClick := VidCropDbl;
+  FVidCropPaint.OnMouseDown := VidCropDown;
+  FVidCropPaint.OnMouseMove := VidCropMove;
+  FVidCropPaint.OnMouseUp := VidCropUp;
+
+  FTrimTipHost := TRectangle.Create(Self);
+  FTrimTipHost.Parent := FBody;
+  FTrimTipHost.Align := TAlignLayout.None;
+  FTrimTipHost.HitTest := False;
+  FTrimTipHost.Visible := False;
+  FTrimTipHost.Width := 52;
+  FTrimTipHost.Height := 16;
+  FTrimTipHost.XRadius := 4;
+  FTrimTipHost.YRadius := 4;
+  FTrimTipHost.Stroke.Kind := TBrushKind.None;
+  FTrimTipText := TText.Create(Self);
+  FTrimTipText.Parent := FTrimTipHost;
+  FTrimTipText.Align := TAlignLayout.Client;
+  FTrimTipText.HitTest := False;
+  ApplyFluentText(FTrimTipText, 11, False);
+  FTrimTipText.TextSettings.HorzAlign := TTextAlign.Center;
+  FTrimTipText.TextSettings.VertAlign := TTextAlign.Center;
+
+  FVidTools := TLayout.Create(Self);
+  FVidTools.Parent := FBody;
+  FVidTools.Align := TAlignLayout.Bottom;
+  FVidTools.Height := 40;
+  FVidTools.Visible := False;
+  FVidTools.HitTest := True;
+  FVidRatio := TLayout.Create(Self);
+  FVidRatio.Parent := FVidTools;
+  FVidRatio.Align := TAlignLayout.Top;
+  FVidRatio.Height := 36;
+  FVidRatio.Visible := False;
+  FVidRatio.HitTest := True;
+  FVidToolRow := TLayout.Create(Self);
+  FVidToolRow.Parent := FVidTools;
+  FVidToolRow.Align := TAlignLayout.Client;
+  FVidToolRow.HitTest := True;
 
   FMediaBar := TLayout.Create(Self);
   FMediaBar.Parent := FBody;
-  FMediaBar.Align := TAlignLayout.Bottom;
+  { MostBottom держит полосу ниже панели правок, даже если та выше 48. }
+  FMediaBar.Align := TAlignLayout.MostBottom;
   FMediaBar.Height := 48;
   FMediaBar.Visible := False;
   FBtnPlay := CreateFluentButton(Self, FMediaBar, #$E768, '', fbkStandard, MediaPlayW, MediaPlayClick);
   FBtnPlay.SetCaption(L('qv.start'));
   FBtnPlay.Align := TAlignLayout.Left;
+  TightenMediaCaption(FBtnPlay);
+  FBtnVolume := CreateFluentButton(Self, FMediaBar, #$E995, '', fbkSubtle, MediaVolW, VolumeClick);
+  FBtnVolume.Align := TAlignLayout.Left;
+  FBtnVolume.OnMouseWheel := VolumeWheel;
+  TrHint(FBtnVolume, 'qv.volume');
   FTimeText := TText.Create(Self);
   FTimeText.Parent := FMediaBar;
   FTimeText.Align := TAlignLayout.Left;
@@ -1484,6 +1685,11 @@ begin
   FTimeText.TextSettings.HorzAlign := TTextAlign.Center;
   FTimeText.TextSettings.VertAlign := TTextAlign.Center;
   FTimeText.Text := '00:00 / 00:00';
+  FBtnVidEdit := CreateFluentButton(Self, FMediaBar, #$E70F, '', fbkSubtle, MediaEditW, VidEditClick);
+  FBtnVidEdit.Align := TAlignLayout.Right;
+  FBtnVidEdit.Margins.Left := 4;
+  FBtnVidEdit.Visible := False;
+  TrHint(FBtnVidEdit, 'qv.edit');
   FBtnSaveFrame := CreateFluentButton(Self, FMediaBar, #$E722, '', fbkSubtle, MediaFrameW, MediaSaveFrameClick);
   FBtnSaveFrame.Align := TAlignLayout.Right;
   FBtnSaveFrame.Margins.Left := 4;
@@ -1492,6 +1698,7 @@ begin
   FBtnSaveFrame.Visible := False;
   FBtnSaveClip := CreateFluentButton(Self, FMediaBar, #$E74E, '', fbkAccent, MediaSaveW, MediaSaveClick);
   TrButton(FBtnSaveClip, 'qv.save');
+  TightenMediaCaption(FBtnSaveClip);
   FBtnSaveClip.Align := TAlignLayout.Right;
   FBtnSaveClip.Margins.Left := 8;
   TrHint(FBtnSaveClip, 'qv.save');
@@ -1505,6 +1712,43 @@ begin
   FSeekBox.OnMouseDown := SeekMouseDown;
   FSeekBox.OnMouseMove := SeekMouseMove;
   FSeekBox.OnMouseUp := SeekMouseUp;
+  FSeekBox.OnMouseLeave := SeekMouseLeave;
+
+  FVolShade := TRectangle.Create(Self);
+  FVolShade.Parent := Self;
+  FVolShade.Align := TAlignLayout.Client;
+  FVolShade.HitTest := True;
+  FVolShade.Visible := False;
+  FVolShade.Stroke.Kind := TBrushKind.None;
+  FVolShade.Fill.Kind := TBrushKind.None;
+  FVolShade.OnMouseDown := VolShadeDown;
+  FVolShade.OnMouseWheel := VolumeWheel;
+  FVolPop := TRectangle.Create(Self);
+  FVolPop.Parent := Self;
+  FVolPop.Align := TAlignLayout.None;
+  FVolPop.Width := 46;
+  FVolPop.Height := 148;
+  FVolPop.XRadius := 8;
+  FVolPop.YRadius := 8;
+  FVolPop.Visible := False;
+  FVolPop.HitTest := True;
+  FVolPop.CanFocus := False;
+  FVolPop.TabStop := False;
+  FVolPop.Stroke.Kind := TBrushKind.Solid;
+  FVolPop.Stroke.Thickness := 1;
+  FVolPop.OnMouseWheel := VolumeWheel;
+  FVolTrack := TPaintBox.Create(Self);
+  FVolTrack.Parent := FVolPop;
+  FVolTrack.Align := TAlignLayout.Client;
+  FVolTrack.Margins.Rect := TRectF.Create(6, 8, 6, 8);
+  FVolTrack.HitTest := True;
+  FVolTrack.AutoCapture := True;
+  FVolTrack.OnPaint := VolTrackPaint;
+  FVolTrack.OnMouseDown := VolTrackDown;
+  FVolTrack.OnMouseMove := VolTrackMove;
+  FVolTrack.OnMouseUp := VolTrackUp;
+  FVolTrack.OnMouseWheel := VolumeWheel;
+  LayoutVidTools;
 end;
 
 procedure TFilePreview.SetShowClose(AValue: Boolean);
@@ -1546,6 +1790,14 @@ begin
     FSyncTimer.Enabled := True;
   end;
   {$ENDIF}
+  if FVolOpen then
+    PlaceVolPop;
+  PlaceTrimTip;
+  if FVidEdit then
+    LayoutVidTools;
+  if Assigned(FVidStill) and (FVidStill.Bitmap.Width > 0) and
+     (FVidStill.Visible or FVidCropping or FVidEdit or (Length(FVidOps) > 0)) then
+    PlaceVidWork;
   if FFontOn then
     LayoutFont;
   if FMeshOn and Assigned(FImgHost) and FImgHost.Visible and Assigned(FImage) and
@@ -1911,8 +2163,12 @@ begin
   if (P.X < 0) or (P.Y < 0) or (P.X >= FBody.Width) or (P.Y >= FBody.Height) then
     Exit;
   Bottom := FBody.Height;
+  if FVolOpen or FVidCropping then
+    Exit;
   if Assigned(FMediaBar) and FMediaBar.Visible then
     Bottom := FMediaBar.Position.Y;
+  if Assigned(FVidTools) and FVidTools.Visible then
+    Bottom := Min(Bottom, FVidTools.Position.Y);
   Result := P.Y < Bottom;
 end;
 
@@ -1944,6 +2200,8 @@ begin
     AOn := False;
   FVideoClickPending := False;
   {$IFDEF MSWINDOWS}
+  if AOn then
+    CloseMediaVolume;
   if Assigned(FMpv) then
     FMpv.SetFullscreen(AOn);
   if AOn and ((FMpv = nil) or not FMpv.Fullscreen) then
@@ -2063,6 +2321,13 @@ begin
   if (Key = vkEscape) and FVideoFull then
   begin
     SetVideoFullscreen(False);
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
+  if (Key = vkEscape) and FVidEdit then
+  begin
+    LeaveVidEdit;
     Key := 0;
     KeyChar := #0;
     Exit;
@@ -2293,6 +2558,8 @@ begin
       end;
     end;
     UpdateMediaHud;
+    WatchVolClick;
+    RefreshVidWork(False);
   end;
 end;
 
@@ -8664,6 +8931,40 @@ begin
   FTrimA := 0;
   FTrimB := 0;
   FSeekDrag := 0;
+  FTrimTip := 0;
+  if Assigned(FTrimTipHost) then
+    FTrimTipHost.Visible := False;
+  SetLength(FVidOps, 0);
+  FVidEdit := False;
+  RestoreMediaBarButtons;
+  FVidCropping := False;
+  FVidCropDrag := -1;
+  CloseMediaVolume;
+  HideVidWork;
+  if Assigned(FVidStill) then
+    FVidStill.Bitmap.SetSize(0, 0);
+  ClearVidFrame;
+  FVidStillMs := 0;
+  if Assigned(FVidTools) then
+  begin
+    FVidTools.Visible := False;
+    FVidTools.Height := 40;
+  end;
+  if Assigned(FVidRatio) then
+    FVidRatio.Visible := False;
+  if Assigned(FBtnVApply) then
+    FBtnVApply.Visible := False;
+  if Assigned(FVidCropPaint) then
+    FVidCropPaint.Visible := False;
+  if Assigned(FBtnVidEdit) then
+  begin
+    FBtnVidEdit.Visible := not AAudio;
+    FBtnVidEdit.SetSelected(False);
+  end;
+  {$IFDEF MSWINDOWS}
+  FUiVol := RememberedMediaVolume;
+  {$ENDIF}
+  UpdateVolIcon;
   FMediaPaused := False;
   FMediaAtEnd := False;
   FVideoClickPending := False;
@@ -8756,6 +9057,33 @@ begin
   FVideoClickPending := False;
   if FVideoFull then
     SetVideoFullscreen(False);
+  FTrimTip := 0;
+  if Assigned(FTrimTipHost) then
+    FTrimTipHost.Visible := False;
+  CloseMediaVolume;
+  FVidEdit := False;
+  RestoreMediaBarButtons;
+  FVidCropping := False;
+  FVidCropDrag := -1;
+  SetLength(FVidOps, 0);
+  HideVidWork;
+  if Assigned(FVidStill) then
+    FVidStill.Bitmap.SetSize(0, 0);
+  ClearVidFrame;
+  FVidStillMs := 0;
+  if Assigned(FVidTools) then
+    FVidTools.Visible := False;
+  if Assigned(FVidRatio) then
+    FVidRatio.Visible := False;
+  if Assigned(FBtnVApply) then
+    FBtnVApply.Visible := False;
+  if Assigned(FVidCropPaint) then
+    FVidCropPaint.Visible := False;
+  if Assigned(FBtnVidEdit) then
+  begin
+    FBtnVidEdit.Visible := False;
+    FBtnVidEdit.SetSelected(False);
+  end;
   FIsAudio := False;
   FIsVideo := False;
   FFrameStep := 0;
@@ -9064,6 +9392,7 @@ begin
     Exit;
   if not (FIsAudio or FIsVideo) then
     Exit;
+  CloseMediaVolume;
   FSaveMedia := True;
   FSaveFont := False;
   FSaveArmed := False;
@@ -9116,10 +9445,10 @@ end;
 
 procedure TFilePreview.SaveQuickFrame;
 var
-  Src, Dst: string;
+  Src, Dst, Vf: string;
   At: Double;
   Gen, N: Integer;
-  Shot: TBitmap;
+  Shot, Next: TBitmap;
 begin
   if FExporting or not FIsVideo or (FPath = '') or not TFile.Exists(FPath) then
     Exit;
@@ -9132,7 +9461,21 @@ begin
       '_frame ' + IntToStr(N) + '.png';
     Inc(N);
   end;
-  Shot := CapturePlaybackBitmap;
+  Vf := '';
+  if Length(FVidOps) > 0 then
+    Vf := VideoFilterText;
+  if Assigned(FVidFrame) and (FVidFrame.Width > 8) then
+    Shot := RenderOps(FVidFrame, FVidOps)
+  else
+  begin
+    Shot := CapturePlaybackBitmap;
+    if (Shot <> nil) and (Length(FVidOps) > 0) then
+    begin
+      Next := RenderOps(Shot, FVidOps);
+      Shot.Free;
+      Shot := Next;
+    end;
+  end;
   if Shot <> nil then
   try
     if SaveImage(Shot, Dst, isfPng, 100) then
@@ -9160,7 +9503,7 @@ begin
       Msg := '';
       try
 {$IFDEF MSWINDOWS}
-        Ok := ExportVideoFrame(Src, Dst, At, 90, Msg);
+        Ok := ExportVideoFrame(Src, Dst, At, 90, Vf, Msg);
 {$ELSE}
         Msg := 'qv.framewin';
 {$ENDIF}
@@ -9191,7 +9534,7 @@ end;
 
 procedure TFilePreview.CommitMediaSave;
 var
-  Path, Src, Err: string;
+  Path, Src, Err, Vf: string;
   Kind, Ix, Q, Crf, Bitrate, Gen: Integer;
   A0, B0, Dur0, At: Double;
   CopyOnly, Full: Boolean;
@@ -9254,6 +9597,11 @@ begin
   if B0 <= A0 then
     B0 := A0 + 0.2;
   CopyOnly := (Kind = 0) and (Ix <= 0);
+  Vf := '';
+  if FIsVideo and (Kind <> 2) then
+    Vf := VideoFilterText;
+  if Vf <> '' then
+    CopyOnly := False;
   {$IFDEF MSWINDOWS}
   if not ((Kind = 0) and CopyOnly and Full and
       SameText(ExtractFileExt(Src), ExtractFileExt(Path))) then
@@ -9281,7 +9629,7 @@ begin
 {$IFDEF MSWINDOWS}
         case Kind of
           1:
-            Ok := ExportVideoFrame(Src, Path, At, Q, Msg);
+            Ok := ExportVideoFrame(Src, Path, At, Q, Vf, Msg);
           2:
             Ok := ExportAudioOnly(Src, Path, A0, B0, Bitrate, Msg);
         else
@@ -9296,7 +9644,7 @@ begin
             Ok := ExportClipCopy(Src, Path, A0, B0, Msg)
           else
             { Копия потока с -ss до -i начинает файл с нуля и доходит до конечного маркера. }
-            Ok := ExportClipEncode(Src, Path, A0, B0, Crf, Msg);
+            Ok := ExportClipEncode(Src, Path, A0, B0, Crf, Vf, Msg);
         end;
 {$ELSE}
         Msg := 'qv.mediawin';
@@ -9592,6 +9940,7 @@ begin
         FSeekBox.Repaint;
       if Assigned(FWaveBox) and FWaveBox.Visible then
         FWaveBox.Repaint;
+      UpdateTrimTip(Box, X, False);
       Exit;
     end;
   end;
@@ -9618,6 +9967,7 @@ begin
   Box.Repaint;
   if Assigned(FWaveBox) and FWaveBox.Visible then
     FWaveBox.Repaint;
+  UpdateTrimTip(Box, X, False);
 end;
 
 procedure TFilePreview.SeekMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
@@ -9633,7 +9983,11 @@ begin
       Exit;
     end;
   if FSeekDrag = 0 then
+  begin
+    if Sender is TPaintBox then
+      UpdateTrimTip(TPaintBox(Sender), X, False);
     Exit;
+  end;
   Box := Sender as TPaintBox;
   W := Box.Width;
   FTrimDragBox := Box;
@@ -9652,6 +10006,7 @@ begin
     FSeekBox.Repaint;
   if Assigned(FWaveBox) and FWaveBox.Visible then
     FWaveBox.Repaint;
+  UpdateTrimTip(Box, X, False);
 end;
 
 procedure TFilePreview.SeekMouseUp(Sender: TObject; Button: TMouseButton;
@@ -9694,7 +10049,18 @@ begin
   FSeekDrag := 0;
   FTrimCarry := False;
   FTrimMovedHead := False;
+  FTrimTip := 0;
   UpdateMediaHud;
+end;
+
+procedure TFilePreview.SeekMouseLeave(Sender: TObject);
+begin
+  if FSeekDrag <> 0 then
+    Exit;
+  if Sender is TPaintBox then
+    UpdateTrimTip(TPaintBox(Sender), 0, True)
+  else
+    UpdateTrimTip(nil, 0, True);
 end;
 
 procedure TFilePreview.UpdateMediaHud;
@@ -9750,6 +10116,10 @@ begin
     FSeekBox.Repaint;
   if Assigned(FWaveBox) and FWaveBox.Visible then
     FWaveBox.Repaint;
+  UpdateVolIcon;
+  PlaceTrimTip;
+  if FVolOpen then
+    PlaceVolPop;
   RefreshVideoLabel;
 end;
 
@@ -12289,6 +12659,10 @@ begin
   HideVideoStill;
   if Assigned(FSaveShade) then
     FSaveShade.Visible := False;
+  if FVidCropping then
+    PlaceVidWork
+  else if FVidEdit or (Length(FVidOps) > 0) then
+    RefreshVidWork(True);
   {$IFDEF MSWINDOWS}
   if FUsingMpv and FIsVideo then
     SyncHostWnd;
@@ -12309,8 +12683,11 @@ procedure TFilePreview.SetMediaShelfLocked(ALock: Boolean);
   end;
 begin
   Gate(FBtnPlay);
+  Gate(FBtnVolume);
+  Gate(FBtnVidEdit);
   Gate(FBtnSaveClip);
   Gate(FBtnSaveFrame);
+  Gate(FVidTools);
   Gate(FSeekBox);
   Gate(FWaveBox);
 end;
@@ -12502,6 +12879,28 @@ begin
   HideVideoStill;
   if not FIsVideo then
     Exit;
+  if Assigned(FVidStill) and FVidStill.Visible and (FVidStill.Bitmap.Width > 0) then
+  begin
+    if FSaveStill = nil then
+    begin
+      FSaveStill := TImage.Create(Self);
+      FSaveStill.Parent := FBody;
+      FSaveStill.Stored := False;
+      FSaveStill.HitTest := False;
+      FSaveStill.Align := TAlignLayout.None;
+      FSaveStill.WrapMode := TImageWrapMode.Stretch;
+    end;
+    FSaveStill.Bitmap.Assign(FVidStill.Bitmap);
+    FSaveStill.SetBounds(FVidStill.Position.X, FVidStill.Position.Y,
+      FVidStill.Width, FVidStill.Height);
+    FSaveStill.Visible := True;
+    FVidStill.Visible := False;
+    if Assigned(FVidBack) then
+      FVidBack.Visible := False;
+    if Assigned(FVidCropPaint) then
+      FVidCropPaint.Visible := False;
+    Exit;
+  end;
 {$IFDEF MSWINDOWS}
   if not Assigned(FMpv) or not FMpv.HostWindow(Wnd) then
     Exit;
@@ -13576,7 +13975,7 @@ end;
 procedure TFilePreview.SyncHostWnd;
 var
   Form: TCommonCustomForm;
-  R: TRectF;
+  R, Hole: TRectF;
   P1, P2, S1, S2: TPointF;
   WR: TRect;
   ParentWnd: HWND;
@@ -13600,6 +13999,9 @@ begin
     else
       R.Bottom := R.Bottom - FMediaBar.Height;
   end;
+  if Assigned(FVidTools) and FVidTools.Visible and
+     (FVidTools.AbsoluteRect.Top > R.Top + 8) then
+    R.Bottom := Min(R.Bottom, FVidTools.AbsoluteRect.Top);
   P1 := TPointF.Create(R.Left, R.Top);
   P2 := TPointF.Create(R.Right, R.Bottom);
   S1 := Form.ClientToScreen(P1);
@@ -13610,11 +14012,25 @@ begin
   { Видео — дочернее окно формы, прямоугольник в экранных координатах области превью }
   if FUsingMpv and FIsVideo and Assigned(FMpv) and (not FDestroying) then
   begin
-    if Visible and ParentedVisible and (ScreenR.Width > 8) and (ScreenR.Height > 8) and
-       not (Assigned(FSaveShade) and FSaveShade.Visible) then
+    if FVideoFull then
+      FMpv.SetBoundsScreen(ScreenR)
+    else if Visible and ParentedVisible and (ScreenR.Width > 8) and (ScreenR.Height > 8) and
+       not (Assigned(FSaveShade) and FSaveShade.Visible) and not VidWorkOn then
       FMpv.SetBoundsScreen(ScreenR)
     else
       FMpv.SetBoundsScreen(TRect.Create(0, 0, 0, 0));
+    if not FVideoFull then
+    begin
+      if FVolOpen and not VidWorkOn and Assigned(FVolPop) and FVolPop.Visible and
+         not (Assigned(FSaveShade) and FSaveShade.Visible) then
+      begin
+        Hole := CtrlScreenRect(FVolPop);
+        FMpv.SetScreenHole(TRect.Create(Round(Hole.Left), Round(Hole.Top),
+          Round(Hole.Right), Round(Hole.Bottom)), True);
+      end
+      else
+        FMpv.SetScreenHole(TRect.Create(0, 0, 0, 0), False);
+    end;
   end;
 {$ENDIF}
 
@@ -15033,7 +15449,1374 @@ begin
   Repaint;
 end;
 
+procedure TFilePreview.UpdateTrimTip(ABox: TPaintBox; X: Single; ALeave: Boolean);
+var
+  XA, XB, Dur: Double;
+  Tip: Integer;
+begin
+  Tip := 0;
+  if not ALeave and (FIsAudio or FIsVideo) and (FSeekDrag <> 1) then
+  begin
+    if FSeekDrag in [2, 3] then
+      Tip := FSeekDrag
+    else if Assigned(ABox) then
+    begin
+      Dur := FMediaDur;
+      if Dur <= 0 then
+        Dur := 1;
+      XA := MediaTimeToX(ABox, FTrimA);
+      if FTrimB > FTrimA then
+        XB := MediaTimeToX(ABox, FTrimB)
+      else
+        XB := MediaTimeToX(ABox, Dur);
+      if Abs(X - XA) <= 10 then
+        Tip := 2
+      else if Abs(X - XB) <= 10 then
+        Tip := 3;
+    end;
+  end;
+  FTrimTip := Tip;
+  if Tip <> 0 then
+    FTrimTipBox := ABox;
+  if Assigned(FSeekBox) then
+    FSeekBox.Repaint;
+  if Assigned(FWaveBox) and FWaveBox.Visible then
+    FWaveBox.Repaint;
+  PlaceTrimTip;
+end;
+
+procedure TFilePreview.PlaceTrimTip;
+var
+  Box: TPaintBox;
+  Tm: Double;
+  P: TPointF;
+  Text: string;
+  X, Y, W: Single;
+begin
+  if not Assigned(FTrimTipHost) or not Assigned(FBody) then
+    Exit;
+  if (FTrimTip <> 2) and (FTrimTip <> 3) then
+  begin
+    FTrimTipHost.Visible := False;
+    Exit;
+  end;
+  if Assigned(FSaveShade) and FSaveShade.Visible then
+  begin
+    FTrimTipHost.Visible := False;
+    Exit;
+  end;
+  Box := FTrimTipBox;
+  if Box = nil then
+  begin
+    FTrimTipHost.Visible := False;
+    Exit;
+  end;
+  if FTrimTip = 2 then
+    Tm := FTrimA
+  else
+    Tm := FTrimB;
+  Text := FormatMediaClock(Tm);
+  FTrimTipText.Text := Text;
+  W := Max(52, Length(Text) * 7 + 14);
+  P := FBody.AbsoluteToLocal(Box.LocalToAbsolute(TPointF.Create(
+    MediaTimeToX(Box, Tm), 0)));
+  if Box = FWaveBox then
+    Y := P.Y + 4
+  else
+    Y := P.Y - 18;
+  X := P.X - W / 2;
+  if X < 4 then
+    X := 4;
+  if X + W > FBody.Width - 4 then
+    X := FBody.Width - 4 - W;
+  if Y < 2 then
+    Y := 2;
+  FTrimTipHost.SetBounds(X, Y, W, 16);
+  FTrimTipHost.Visible := True;
+  FTrimTipHost.BringToFront;
+end;
+
+procedure TFilePreview.UpdateVolIcon;
+var
+  V: Single;
+begin
+  if not Assigned(FBtnVolume) then
+    Exit;
+  {$IFDEF MSWINDOWS}
+  V := RememberedMediaVolume;
+  {$ELSE}
+  V := FUiVol;
+  {$ENDIF}
+  if not FVolDrag and (Abs(V - FUiVol) > 0.001) then
+  begin
+    FUiVol := V;
+    if Assigned(FVolTrack) then
+      FVolTrack.Repaint;
+  end;
+  if V <= 0.001 then
+    FBtnVolume.SetIcon(#$E74F)
+  else if V <= 0.25 then
+    FBtnVolume.SetIcon(#$E992)
+  else if V <= 0.50 then
+    FBtnVolume.SetIcon(#$E993)
+  else if V <= 0.75 then
+    FBtnVolume.SetIcon(#$E994)
+  else
+    FBtnVolume.SetIcon(#$E995);
+end;
+
+procedure TFilePreview.SetUiVolume(ALevel: Single);
+begin
+  if ALevel < 0 then
+    ALevel := 0
+  else if ALevel > 1 then
+    ALevel := 1;
+  FUiVol := ALevel;
+  {$IFDEF MSWINDOWS}
+  RememberMediaVolume(ALevel);
+  if Assigned(FMpv) then
+    FMpv.SetVolumeLevel(ALevel);
+  {$ENDIF}
+  UpdateVolIcon;
+  if Assigned(FVolTrack) then
+    FVolTrack.Repaint;
+  if not FVolDrag then
+    StoreMediaVolume;
+end;
+
+procedure TFilePreview.StoreMediaVolume;
+var
+  S: TAppSettings;
+  N: Integer;
+begin
+  S := LiveAppSettings;
+  if S = nil then
+    Exit;
+  N := EnsureRange(Round(FUiVol * 100), 0, 100);
+  if S.MediaVolume = N then
+    Exit;
+  S.MediaVolume := N;
+  S.SaveAsync;
+end;
+
+procedure TFilePreview.VolumeWheel(Sender: TObject; Shift: TShiftState;
+  WheelDelta: Integer; var Handled: Boolean);
+{$IFDEF MSWINDOWS}
+var
+  P: TPoint;
+  S: TPointF;
+{$ENDIF}
+begin
+  if not (FIsAudio or FIsVideo) or (WheelDelta = 0) then
+    Exit;
+  if Assigned(FSaveShade) and FSaveShade.Visible then
+    Exit;
+  if Sender = FVolShade then
+  begin
+    {$IFDEF MSWINDOWS}
+    if not GetCursorPos(P) then
+      Exit;
+    S := TPointF.Create(P.X, P.Y);
+    if not CtrlScreenRect(FBtnVolume).Contains(S) and
+       not CtrlScreenRect(FVolPop).Contains(S) then
+      Exit;
+    {$ELSE}
+    Exit;
+    {$ENDIF}
+  end;
+  Handled := True;
+  SetUiVolume(FUiVol + (WheelDelta / 120) * 0.05);
+end;
+
+procedure TFilePreview.CloseMediaVolume;
+begin
+  FVolDrag := False;
+  if Assigned(FVolShade) then
+    FVolShade.Visible := False;
+  if Assigned(FVolPop) then
+    FVolPop.Visible := False;
+  if not FVolOpen then
+    Exit;
+  FVolOpen := False;
+  {$IFDEF MSWINDOWS}
+  if Assigned(FMpv) then
+    FMpv.SetScreenHole(TRect.Create(0, 0, 0, 0), False);
+  {$ENDIF}
+end;
+
+procedure TFilePreview.PlaceVolPop;
+var
+  P: TPointF;
+  X, Y: Single;
+begin
+  if not FVolOpen or not Assigned(FVolPop) or not Assigned(FBtnVolume) then
+    Exit;
+  P := AbsoluteToLocal(FBtnVolume.LocalToAbsolute(
+    TPointF.Create(FBtnVolume.Width / 2, 0)));
+  X := P.X - FVolPop.Width / 2;
+  Y := P.Y - FVolPop.Height - 6;
+  if X < 4 then
+    X := 4;
+  if Y < 4 then
+    Y := 4;
+  if X + FVolPop.Width > Width - 4 then
+    X := Width - FVolPop.Width - 4;
+  FVolPop.SetBounds(X, Y, 46, 148);
+end;
+
+procedure TFilePreview.VolumeClick(Sender: TObject);
+begin
+  if not (FIsAudio or FIsVideo) then
+    Exit;
+  if Assigned(FSaveShade) and FSaveShade.Visible then
+    Exit;
+  if FVolOpen then
+  begin
+    CloseMediaVolume;
+    Exit;
+  end;
+  {$IFDEF MSWINDOWS}
+  if Assigned(FMpv) then
+    FUiVol := FMpv.VolumeLevel
+  else
+    FUiVol := RememberedMediaVolume;
+  {$ENDIF}
+  FVolOpen := True;
+  if Assigned(FVolShade) then
+  begin
+    FVolShade.Visible := True;
+    FVolShade.BringToFront;
+  end;
+  if Assigned(FVolPop) then
+  begin
+    FVolPop.Visible := True;
+    PlaceVolPop;
+    FVolPop.BringToFront;
+  end;
+  UpdateVolIcon;
+  if Assigned(FVolTrack) then
+    FVolTrack.Repaint;
+  {$IFDEF MSWINDOWS}
+  if FUsingMpv and FIsVideo then
+    SyncHostWnd;
+  {$ENDIF}
+end;
+
+procedure TFilePreview.VolShadeDown(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Single);
+begin
+  if FVolDrag or (Button <> TMouseButton.mbLeft) then
+    Exit;
+  CloseMediaVolume;
+end;
+
+procedure TFilePreview.VolTrackDown(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Single);
+begin
+  if Button <> TMouseButton.mbLeft then
+    Exit;
+  FVolDrag := True;
+  if Assigned(FVolTrack) and Assigned(FVolTrack.Root) then
+    FVolTrack.Root.Captured := FVolTrack;
+  VolTrackMove(Sender, Shift, X, Y);
+end;
+
+procedure TFilePreview.VolTrackMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+var
+  H, T: Single;
+begin
+  if not FVolDrag or not Assigned(FVolTrack) then
+    Exit;
+  if not (ssLeft in Shift) then
+  begin
+    VolTrackUp(Sender, TMouseButton.mbLeft, Shift, X, Y);
+    Exit;
+  end;
+  H := FVolTrack.Height;
+  if H < 1 then
+    H := 1;
+  T := 1 - EnsureRange(Y / H, 0, 1);
+  SetUiVolume(T);
+end;
+
+procedure TFilePreview.VolTrackUp(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Single);
+begin
+  FVolDrag := False;
+  if Assigned(FVolTrack) and Assigned(FVolTrack.Root) and
+     Assigned(FVolTrack.Root.Captured) and
+     (FVolTrack.Root.Captured.GetObject = FVolTrack) then
+    FVolTrack.Root.Captured := nil;
+  StoreMediaVolume;
+end;
+
+procedure TFilePreview.VolTrackPaint(Sender: TObject; Canvas: TCanvas);
+var
+  R, Track, FillR: TRectF;
+  Cx, Cy: Single;
+begin
+  if not Assigned(FVolTrack) then
+    Exit;
+  R := FVolTrack.LocalRect;
+  Cx := R.Left + R.Width / 2;
+  Track := TRectF.Create(Cx - 3, R.Top + 6, Cx + 3, R.Bottom - 6);
+  if Track.Height < 4 then
+    Exit;
+  Canvas.Fill.Kind := TBrushKind.Solid;
+  Canvas.Fill.Color := FColors.ControlFill;
+  Canvas.FillRect(Track, 3, 3, AllCorners, 1);
+  Cy := Track.Bottom - EnsureRange(FUiVol, 0, 1) * Track.Height;
+  FillR := TRectF.Create(Track.Left, Cy, Track.Right, Track.Bottom);
+  Canvas.Fill.Color := FColors.SelectionColor;
+  Canvas.FillRect(FillR, 3, 3, AllCorners, 1);
+  Canvas.FillEllipse(TRectF.Create(Cx - 7, Cy - 7, Cx + 7, Cy + 7), 1);
+end;
+
+procedure TFilePreview.WatchVolClick;
+{$IFDEF MSWINDOWS}
+var
+  P: TPoint;
+  S: TPointF;
+  Pop, Btn: TRectF;
+{$ENDIF}
+begin
+  if not FVolOpen or FVolDrag then
+    Exit;
+  {$IFDEF MSWINDOWS}
+  if (GetAsyncKeyState(VK_LBUTTON) and $8000) = 0 then
+    Exit;
+  if not GetCursorPos(P) then
+    Exit;
+  S := TPointF.Create(P.X, P.Y);
+  Pop := CtrlScreenRect(FVolPop);
+  Btn := CtrlScreenRect(FBtnVolume);
+  if Pop.Contains(S) or Btn.Contains(S) then
+    Exit;
+  CloseMediaVolume;
+  {$ENDIF}
+end;
+
+procedure TFilePreview.LayoutVidTools;
+const
+  Widths: array[0..8] of Integer = (84, 84, 48, 40, 40, 40, 40, 40, 48);
+  Tags: array[0..8] of Integer = (8, 0, 1, 2, 3, 4, 5, 6, 7);
+var
+  I: Integer;
+  X, RowW, SaveW: Single;
+  Names: array[0..8] of string;
+  Tools: array[0..4] of TFluentButton;
+begin
+  if Assigned(FVidToolRow) and not Assigned(FBtnVCrop) then
+  begin
+    FBtnVCrop := MakeIconButton(Self, FVidToolRow, #$E7A8, '', fbkSubtle, 36, VidCropClick);
+    TrHint(FBtnVCrop, 'qv.crop');
+    FBtnVFlipH := MakeIconButton(Self, FVidToolRow, #$E8AB, '', fbkSubtle, 36, VidFlipClick);
+    FBtnVFlipH.Tag := 0;
+    TrHint(FBtnVFlipH, 'qv.flipH');
+    FBtnVFlipV := MakeIconButton(Self, FVidToolRow, #$E8AB, '', fbkSubtle, 36, VidFlipClick);
+    FBtnVFlipV.Tag := 1;
+    TrHint(FBtnVFlipV, 'qv.flipV');
+    TwistGlyph(FBtnVFlipV, 90, False);
+    FBtnVRot := MakeIconButton(Self, FVidToolRow, #$E7AD, '', fbkSubtle, 36, VidRotClick);
+    TrHint(FBtnVRot, 'qv.rotate');
+    FBtnVReset := MakeIconButton(Self, FVidToolRow, #$E7A7, '', fbkSubtle, 36, VidResetClick);
+    TrHint(FBtnVReset, 'qv.reset');
+    FBtnVApply := MakeIconButton(Self, FVidRatio, #$E73E, '', fbkAccent, 36, VidApplyClick);
+    FBtnVApply.Visible := False;
+    TrHint(FBtnVApply, 'qv.apply');
+  end;
+  Tools[0] := FBtnVCrop;
+  Tools[1] := FBtnVFlipH;
+  Tools[2] := FBtnVFlipV;
+  Tools[3] := FBtnVRot;
+  Tools[4] := FBtnVReset;
+  X := 4;
+  for I := 0 to High(Tools) do
+    if Assigned(Tools[I]) then
+    begin
+      Tools[I].Align := TAlignLayout.None;
+      Tools[I].Margins.Rect := TRectF.Create(0, 0, 0, 0);
+      Tools[I].SetBounds(X, 4, 36, 32);
+      X := X + 44;
+    end;
+  if FVidEdit and Assigned(FVidToolRow) then
+  begin
+    RowW := FVidToolRow.Width;
+    if RowW < 8 then
+      RowW := FVidTools.Width;
+    SaveW := MediaSaveW;
+    if Assigned(FBtnSaveClip) then
+    begin
+      if FBtnSaveClip.Parent <> FVidToolRow then
+        FBtnSaveClip.Parent := FVidToolRow;
+      FBtnSaveClip.Align := TAlignLayout.None;
+      FBtnSaveClip.Margins.Rect := TRectF.Create(0, 0, 0, 0);
+      FBtnSaveClip.SetBounds(RowW - 8 - SaveW, 4, SaveW, 32);
+      FBtnSaveClip.BringToFront;
+    end;
+  end;
+  if not Assigned(FVidRatio) then
+    Exit;
+  if not Assigned(FVidRatioBtns[0]) then
+  begin
+    Names[0] := L('qv.ratio.original');
+    Names[1] := L('qv.ratio.free');
+    Names[2] := '9:16';
+    Names[3] := '2:3';
+    Names[4] := '3:4';
+    Names[5] := '1:1';
+    Names[6] := '4:3';
+    Names[7] := '3:2';
+    Names[8] := '16:9';
+    for I := 0 to High(FVidRatioBtns) do
+    begin
+      FVidRatioBtns[I] := CreateFluentButton(Self, FVidRatio, '', Names[I], fbkSubtle,
+        Widths[I], VidRatioClick);
+      FVidRatioBtns[I].Align := TAlignLayout.None;
+      FVidRatioBtns[I].Margins.Rect := TRectF.Create(0, 0, 0, 0);
+      FVidRatioBtns[I].Width := Widths[I];
+      FVidRatioBtns[I].Tag := Tags[I];
+    end;
+    TrButton(FVidRatioBtns[0], 'qv.ratio.original');
+    TrButton(FVidRatioBtns[1], 'qv.ratio.free');
+  end;
+  X := 8;
+  for I := 0 to High(FVidRatioBtns) do
+    if Assigned(FVidRatioBtns[I]) then
+    begin
+      FVidRatioBtns[I].Align := TAlignLayout.None;
+      FVidRatioBtns[I].SetBounds(X, 2, FVidRatioBtns[I].Width, 32);
+      X := X + FVidRatioBtns[I].Width + 6;
+    end;
+  if Assigned(FBtnVApply) then
+  begin
+    FBtnVApply.Parent := FVidRatio;
+    FBtnVApply.Align := TAlignLayout.None;
+    FBtnVApply.Margins.Rect := TRectF.Create(0, 0, 0, 0);
+    RowW := FVidRatio.Width;
+    if RowW < 48 then
+      RowW := FVidTools.Width;
+    FBtnVApply.SetBounds(RowW - 8 - 36, 2, 36, 32);
+    FBtnVApply.BringToFront;
+  end;
+end;
+
+procedure TFilePreview.RestoreMediaBarButtons;
+begin
+  if not Assigned(FMediaBar) then
+    Exit;
+  { Сначала все в ноль и без Align, потом Right от правого края.
+    Иначе сортировка по Left ставит кнопки вперемешку. }
+  if Assigned(FBtnVidEdit) then
+  begin
+    FBtnVidEdit.Parent := FMediaBar;
+    FBtnVidEdit.Align := TAlignLayout.None;
+    FBtnVidEdit.Position.X := 0;
+    FBtnVidEdit.Width := MediaEditW;
+    FBtnVidEdit.Margins.Rect := TRectF.Create(4, 4, 2, 4);
+  end;
+  if Assigned(FBtnSaveFrame) then
+  begin
+    FBtnSaveFrame.Parent := FMediaBar;
+    FBtnSaveFrame.Align := TAlignLayout.None;
+    FBtnSaveFrame.Position.X := 0;
+    FBtnSaveFrame.Width := MediaFrameW;
+    FBtnSaveFrame.Margins.Rect := TRectF.Create(4, 4, 2, 4);
+  end;
+  if Assigned(FBtnSaveClip) then
+  begin
+    FBtnSaveClip.Parent := FMediaBar;
+    FBtnSaveClip.Align := TAlignLayout.None;
+    FBtnSaveClip.Position.X := 0;
+    FBtnSaveClip.Width := MediaSaveW;
+    FBtnSaveClip.Margins.Rect := TRectF.Create(8, 4, 2, 4);
+  end;
+  if Assigned(FBtnSaveClip) then
+    FBtnSaveClip.Align := TAlignLayout.Right;
+  if Assigned(FBtnSaveFrame) then
+    FBtnSaveFrame.Align := TAlignLayout.Right;
+  if Assigned(FBtnVidEdit) then
+    FBtnVidEdit.Align := TAlignLayout.Right;
+end;
+
+procedure TFilePreview.LeaveVidEdit;
+begin
+  FVidEdit := False;
+  if Assigned(FBtnVidEdit) then
+    FBtnVidEdit.SetSelected(False);
+  RestoreMediaBarButtons;
+  if Assigned(FVidTools) then
+  begin
+    FVidTools.Visible := False;
+    FVidTools.Height := 40;
+  end;
+  if Assigned(FMediaBar) and (FIsVideo or FIsAudio) then
+    FMediaBar.Visible := True;
+  if Length(FVidOps) = 0 then
+    ClearVidFrame;
+  CancelVidCrop;
+end;
+
+procedure TFilePreview.VidEditClick(Sender: TObject);
+begin
+  if not FIsVideo or FIsAudio then
+    Exit;
+  if Assigned(FSaveShade) and FSaveShade.Visible then
+    Exit;
+  if FVidEdit then
+  begin
+    LeaveVidEdit;
+    Exit;
+  end;
+  CloseMediaVolume;
+  if not FMediaPaused then
+  begin
+    FMediaPaused := True;
+    {$IFDEF MSWINDOWS}
+    if Assigned(FMpv) then
+      FMpv.SetPaused(True);
+    {$ENDIF}
+    if Assigned(FBtnPlay) then
+    begin
+      FBtnPlay.SetIcon(#$E768);
+      FBtnPlay.SetCaption(L('qv.start'));
+    end;
+  end;
+  if not EnsureVidFrame then
+  begin
+    ShowToast(L('qv.toast.noframe'));
+    Exit;
+  end;
+  FVidEdit := True;
+  if Assigned(FBtnVidEdit) then
+    FBtnVidEdit.SetSelected(True);
+  if Assigned(FVidTools) then
+  begin
+    FVidTools.Height := 40;
+    FVidTools.Visible := True;
+    FVidTools.BringToFront;
+  end;
+  LayoutVidTools;
+  if Assigned(FMediaBar) then
+    FMediaBar.Visible := False;
+  RefreshVidWork(True);
+end;
+
+procedure TFilePreview.PushVidRot;
+var
+  N, D: Integer;
+begin
+  if not FIsVideo or FIsAudio then
+    Exit;
+  if FVidCropping then
+    CancelVidCrop;
+  D := 90;
+  N := Length(FVidOps);
+  if (N > 0) and (FVidOps[N - 1].Kind = iopRot) then
+  begin
+    FVidOps[N - 1].Deg := NormDeg(FVidOps[N - 1].Deg + D);
+    if FVidOps[N - 1].Deg = 0 then
+      SetLength(FVidOps, N - 1);
+  end
+  else
+  begin
+    SetLength(FVidOps, N + 1);
+    FVidOps[N].Kind := iopRot;
+    FVidOps[N].Deg := NormDeg(D);
+  end;
+  RefreshVidWork(True);
+end;
+
+procedure TFilePreview.PushVidFlip(AVertical: Boolean);
+var
+  N: Integer;
+  Kind: TImgOpKind;
+begin
+  if not FIsVideo or FIsAudio then
+    Exit;
+  if FVidCropping then
+    CancelVidCrop;
+  if AVertical then
+    Kind := iopFlipV
+  else
+    Kind := iopFlipH;
+  N := Length(FVidOps);
+  if (N > 0) and (FVidOps[N - 1].Kind = Kind) then
+    SetLength(FVidOps, N - 1)
+  else
+  begin
+    SetLength(FVidOps, N + 1);
+    FVidOps[N].Kind := Kind;
+  end;
+  RefreshVidWork(True);
+end;
+
+procedure TFilePreview.PushVidCrop(const ANorm: TRectF);
+var
+  N: Integer;
+begin
+  if not FIsVideo or FIsAudio then
+    Exit;
+  if (ANorm.Width < 0.002) or (ANorm.Height < 0.002) then
+    Exit;
+  N := Length(FVidOps);
+  SetLength(FVidOps, N + 1);
+  FVidOps[N].Kind := iopCrop;
+  FVidOps[N].Crop := ANorm;
+  RefreshVidWork(True);
+end;
+
+procedure TFilePreview.VidRotClick(Sender: TObject);
+begin
+  PushVidRot;
+end;
+
+procedure TFilePreview.VidFlipClick(Sender: TObject);
+begin
+  PushVidFlip((Sender is TControl) and (TControl(Sender).Tag = 1));
+end;
+
+procedure TFilePreview.VidResetClick(Sender: TObject);
+var
+  Pending: Boolean;
+begin
+  if not FIsVideo or FIsAudio or not FVidEdit then
+    Exit;
+  Pending := (Length(FVidOps) > 0) or FVidCropping;
+  if not Pending then
+  begin
+    LeaveVidEdit;
+    Exit;
+  end;
+  SetLength(FVidOps, 0);
+  CancelVidCrop;
+end;
+
+function TFilePreview.VidWorkOn: Boolean;
+begin
+  Result := FIsVideo and not FIsAudio and not FVideoFull and
+    (FVidEdit or (Length(FVidOps) > 0) or FVidCropping) and
+    not (Assigned(FSaveShade) and FSaveShade.Visible);
+end;
+
+procedure TFilePreview.HideVidWork;
+begin
+  if Assigned(FVidBack) then
+    FVidBack.Visible := False;
+  if Assigned(FVidStill) then
+    FVidStill.Visible := False;
+  if Assigned(FVidCropPaint) then
+    FVidCropPaint.Visible := False;
+end;
+
+function TFilePreview.VidPictureRect: TRectF;
+begin
+  Result := TRectF.Empty;
+  if not Assigned(FVidStill) or not Assigned(FVidCropPaint) then
+    Exit;
+  Result := FVidCropPaint.AbsoluteToLocal(
+    FVidStill.LocalToAbsolute(FVidStill.LocalRect));
+end;
+
+procedure TFilePreview.PlaceVidWork;
+var
+  BW, BH, Bottom, AvailW, AvailH, Scale, DW, DH, L, T: Single;
+begin
+  if not Assigned(FVidStill) or not Assigned(FBody) then
+    Exit;
+  if FVidStill.Bitmap.Width < 1 then
+    Exit;
+  BW := FVidStill.Bitmap.Width;
+  BH := FVidStill.Bitmap.Height;
+  Bottom := FBody.Height;
+  if Assigned(FMediaBar) and FMediaBar.Visible then
+    Bottom := Min(Bottom, FMediaBar.Position.Y);
+  if Assigned(FVidTools) and FVidTools.Visible then
+    Bottom := Min(Bottom, FVidTools.Position.Y);
+  AvailW := FBody.Width;
+  AvailH := Bottom;
+  if AvailW < 8 then
+    AvailW := 8;
+  if AvailH < 8 then
+    AvailH := 8;
+  Scale := Min(AvailW / BW, AvailH / BH);
+  DW := BW * Scale;
+  DH := BH * Scale;
+  L := (AvailW - DW) / 2;
+  T := (AvailH - DH) / 2;
+  if Assigned(FVidBack) then
+    FVidBack.Visible := False;
+  FVidStill.SetBounds(L, T, DW, DH);
+  FVidStill.Visible := True;
+  FVidStill.BringToFront;
+  if FVidCropping and Assigned(FVidCropPaint) then
+  begin
+    FVidCropPaint.SetBounds(0, 0, AvailW, AvailH);
+    FVidCropPaint.Visible := True;
+    FVidCropPaint.BringToFront;
+    FVidCropPaint.Repaint;
+  end;
+  if Assigned(FVidTools) and FVidTools.Visible then
+    FVidTools.BringToFront;
+  if Assigned(FMediaBar) and FMediaBar.Visible then
+    FMediaBar.BringToFront;
+  if Assigned(FTrimTipHost) and FTrimTipHost.Visible then
+    FTrimTipHost.BringToFront;
+end;
+
+procedure TFilePreview.ClearVidFrame;
+begin
+  if Assigned(FVidFrame) then
+    FVidFrame.SetSize(0, 0);
+end;
+
+function TFilePreview.EnsureVidFrame: Boolean;
+var
+  Shot: TBitmap;
+begin
+  Result := Assigned(FVidFrame) and (FVidFrame.Width > 8) and (FVidFrame.Height > 8);
+  if Result then
+    Exit;
+  Shot := CapturePlaybackBitmap;
+  if (Shot = nil) or (Shot.Width < 8) or (Shot.Height < 8) then
+  begin
+    FreeAndNil(Shot);
+    Result := False;
+    Exit;
+  end;
+  if FVidFrame = nil then
+    FVidFrame := TBitmap.Create;
+  FVidFrame.Assign(Shot);
+  FreeAndNil(Shot);
+  Result := FVidFrame.Width > 8;
+end;
+
+procedure TFilePreview.RefreshVidWork(AForce: Boolean);
+var
+  Rendered: TBitmap;
+begin
+  if FDestroying then
+    Exit;
+  if not FIsVideo or FIsAudio or FVideoFull then
+    Exit;
+  if Assigned(FSaveShade) and FSaveShade.Visible then
+    Exit;
+  if not VidWorkOn then
+  begin
+    {$IFDEF MSWINDOWS}
+    if FUsingMpv and FIsVideo and Assigned(FVidStill) and FVidStill.Visible then
+      SyncHostWnd;
+    {$ENDIF}
+    HideVidWork;
+    Exit;
+  end;
+  if not EnsureVidFrame then
+    Exit;
+  if not AForce and Assigned(FVidStill) and (FVidStill.Bitmap.Width > 0) then
+  begin
+    PlaceVidWork;
+    Exit;
+  end;
+  Rendered := RenderOps(FVidFrame, FVidOps);
+  try
+    if (Rendered <> nil) and (Rendered.Width > 0) and Assigned(FVidStill) then
+    begin
+      FVidStill.Bitmap.Assign(Rendered);
+      FVidStillMs := TThread.GetTickCount;
+      FVidStillPos := FMediaPos;
+    end;
+  finally
+    FreeAndNil(Rendered);
+  end;
+  PlaceVidWork;
+  {$IFDEF MSWINDOWS}
+  if FUsingMpv then
+    SyncHostWnd;
+  {$ENDIF}
+end;
+
+function TFilePreview.VideoFilterText: string;
+var
+  I, W, H, CW, CH, X, Y, Deg: Integer;
+  Parts: TArray<string>;
+  L, T, R, B: Single;
+
+  procedure Add(const S: string);
+  var
+    N: Integer;
+  begin
+    if S = '' then
+      Exit;
+    N := Length(Parts);
+    SetLength(Parts, N + 1);
+    Parts[N] := S;
+  end;
+
+begin
+  Result := '';
+  W := FVidW;
+  H := FVidH;
+  {$IFDEF MSWINDOWS}
+  if (W < 8) and Assigned(FMpv) then
+    FMpv.VideoPixelSize(W, H);
+  {$ENDIF}
+  if W < 1 then
+    W := 1;
+  if H < 1 then
+    H := 1;
+  for I := 0 to High(FVidOps) do
+    case FVidOps[I].Kind of
+      iopRot:
+        begin
+          Deg := NormDeg(FVidOps[I].Deg);
+          if Deg = 90 then
+          begin
+            Add('transpose=1');
+            CW := W;
+            W := H;
+            H := CW;
+          end
+          else if Deg = 270 then
+          begin
+            Add('transpose=2');
+            CW := W;
+            W := H;
+            H := CW;
+          end
+          else if Deg = 180 then
+            Add('hflip,vflip');
+        end;
+      iopFlipH:
+        Add('hflip');
+      iopFlipV:
+        Add('vflip');
+      iopCrop:
+        begin
+          L := EnsureRange(Min(FVidOps[I].Crop.Left, FVidOps[I].Crop.Right), 0, 1);
+          T := EnsureRange(Min(FVidOps[I].Crop.Top, FVidOps[I].Crop.Bottom), 0, 1);
+          R := EnsureRange(Max(FVidOps[I].Crop.Left, FVidOps[I].Crop.Right), 0, 1);
+          B := EnsureRange(Max(FVidOps[I].Crop.Top, FVidOps[I].Crop.Bottom), 0, 1);
+          if (R - L < 0.01) or (B - T < 0.01) then
+            Continue;
+          if (R - L > 0.995) and (B - T > 0.995) then
+            Continue;
+          X := Round(L * W);
+          Y := Round(T * H);
+          CW := Max(1, Round((R - L) * W));
+          CH := Max(1, Round((B - T) * H));
+          if X + CW > W then
+            CW := Max(1, W - X);
+          if Y + CH > H then
+            CH := Max(1, H - Y);
+          Add(Format('crop=%d:%d:%d:%d', [CW, CH, X, Y]));
+          W := CW;
+          H := CH;
+        end;
+    end;
+  Result := string.Join(',', Parts);
+end;
+
+procedure TFilePreview.CancelVidCrop;
+begin
+  FVidCropping := False;
+  FVidCropDrag := -1;
+  if Assigned(FVidCropPaint) and Assigned(FVidCropPaint.Root) and
+     Assigned(FVidCropPaint.Root.Captured) and
+     (FVidCropPaint.Root.Captured.GetObject = FVidCropPaint) then
+    FVidCropPaint.Root.Captured := nil;
+  if Assigned(FVidRatio) then
+    FVidRatio.Visible := False;
+  if Assigned(FBtnVApply) then
+    FBtnVApply.Visible := False;
+  if Assigned(FVidCropPaint) then
+    FVidCropPaint.Visible := False;
+  if Assigned(FVidTools) then
+    FVidTools.Height := 40;
+  if FVidEdit or (Length(FVidOps) > 0) then
+    RefreshVidWork(True)
+  else
+  begin
+    HideVidWork;
+    {$IFDEF MSWINDOWS}
+    if FUsingMpv and FIsVideo then
+      SyncHostWnd;
+    {$ENDIF}
+  end;
+end;
+
+procedure TFilePreview.ApplyVidCropRatio;
+var
+  Aspect, FrameAspect, Target, W, H, BW, BH: Single;
+begin
+  case FVidCropRatio of
+    1: Aspect := 9 / 16;
+    2: Aspect := 2 / 3;
+    3: Aspect := 3 / 4;
+    4: Aspect := 1;
+    5: Aspect := 4 / 3;
+    6: Aspect := 3 / 2;
+    7: Aspect := 16 / 9;
+    8:
+      if Assigned(FVidStill) and (FVidStill.Bitmap.Width > 0) and
+         (FVidStill.Bitmap.Height > 0) then
+        Aspect := FVidStill.Bitmap.Width / FVidStill.Bitmap.Height
+      else
+        Aspect := 0;
+  else
+    Aspect := 0;
+  end;
+  if Aspect <= 0 then
+    Exit;
+  BW := 1;
+  BH := 1;
+  if Assigned(FVidStill) and (FVidStill.Bitmap.Width > 0) then
+  begin
+    BW := FVidStill.Bitmap.Width;
+    BH := FVidStill.Bitmap.Height;
+  end;
+  FrameAspect := BW / Max(1, BH);
+  if FrameAspect <= 0 then
+    FrameAspect := 1;
+  Target := Aspect / FrameAspect;
+  if Target >= 1 then
+  begin
+    W := 1;
+    H := 1 / Target;
+    if H > 1 then
+    begin
+      W := W * (1 / H);
+      H := 1;
+    end;
+  end
+  else
+  begin
+    H := 1;
+    W := Target;
+  end;
+  W := EnsureRange(W, 0.02, 1);
+  H := EnsureRange(H, 0.02, 1);
+  FVidCropNorm := TRectF.Create((1 - W) / 2, (1 - H) / 2, (1 + W) / 2, (1 + H) / 2);
+end;
+
+procedure TFilePreview.VidRatioClick(Sender: TObject);
+var
+  I: Integer;
+begin
+  if not (Sender is TControl) or not FVidCropping then
+    Exit;
+  if TControl(Sender).Tag = FVidCropRatio then
+    FVidCropRatio := 0
+  else
+    FVidCropRatio := TControl(Sender).Tag;
+  for I := 0 to High(FVidRatioBtns) do
+    if Assigned(FVidRatioBtns[I]) then
+      FVidRatioBtns[I].SetSelected(FVidRatioBtns[I].Tag = FVidCropRatio);
+  ApplyVidCropRatio;
+  if Assigned(FVidCropPaint) then
+    FVidCropPaint.Repaint;
+end;
+
+procedure TFilePreview.VidApplyClick(Sender: TObject);
+var
+  R: TRectF;
+begin
+  if not FVidCropping then
+    Exit;
+  R.Left := EnsureRange(Min(FVidCropNorm.Left, FVidCropNorm.Right), 0, 1);
+  R.Top := EnsureRange(Min(FVidCropNorm.Top, FVidCropNorm.Bottom), 0, 1);
+  R.Right := EnsureRange(Max(FVidCropNorm.Left, FVidCropNorm.Right), 0, 1);
+  R.Bottom := EnsureRange(Max(FVidCropNorm.Top, FVidCropNorm.Bottom), 0, 1);
+  FVidCropNorm := R;
+  if (R.Width < 0.01) or (R.Height < 0.01) or
+     ((R.Width > 0.995) and (R.Height > 0.995)) then
+  begin
+    CancelVidCrop;
+    Exit;
+  end;
+  PushVidCrop(R);
+  CancelVidCrop;
+end;
+
+procedure TFilePreview.VidCropClick(Sender: TObject);
+var
+  I: Integer;
+begin
+  if not FIsVideo or FIsAudio or not FVidEdit then
+    Exit;
+  if FVidCropping then
+  begin
+    CancelVidCrop;
+    Exit;
+  end;
+  if not FMediaPaused then
+  begin
+    FMediaPaused := True;
+    {$IFDEF MSWINDOWS}
+    if Assigned(FMpv) then
+      FMpv.SetPaused(True);
+    {$ENDIF}
+    if Assigned(FBtnPlay) then
+    begin
+      FBtnPlay.SetIcon(#$E768);
+      FBtnPlay.SetCaption(L('qv.start'));
+    end;
+  end;
+  FVidCropping := True;
+  FVidCropRatio := 0;
+  FVidCropNorm := TRectF.Create(0, 0, 1, 1);
+  FVidCropDrag := -1;
+  for I := 0 to High(FVidRatioBtns) do
+    if Assigned(FVidRatioBtns[I]) then
+      FVidRatioBtns[I].SetSelected(FVidRatioBtns[I].Tag = FVidCropRatio);
+  if Assigned(FVidRatio) then
+    FVidRatio.Visible := True;
+  if Assigned(FBtnVApply) then
+    FBtnVApply.Visible := True;
+  if Assigned(FVidTools) then
+  begin
+    FVidTools.Height := 76;
+    FVidTools.Visible := True;
+  end;
+  LayoutVidTools;
+  RefreshVidWork(True);
+end;
+
+function TFilePreview.VidCropHit(X, Y: Single): Integer;
+var
+  R: TRectF;
+  Pts: array[1..8] of TPointF;
+  I: Integer;
+const
+  Slop = 8;
+begin
+  Result := -1;
+  R := VidPictureRect;
+  if R.Width < 2 then
+    Exit;
+  R := TRectF.Create(
+    R.Left + FVidCropNorm.Left * R.Width,
+    R.Top + FVidCropNorm.Top * R.Height,
+    R.Left + FVidCropNorm.Right * R.Width,
+    R.Top + FVidCropNorm.Bottom * R.Height);
+  Pts[1] := TPointF.Create(R.Left, R.Top);
+  Pts[2] := TPointF.Create((R.Left + R.Right) / 2, R.Top);
+  Pts[3] := TPointF.Create(R.Right, R.Top);
+  Pts[4] := TPointF.Create(R.Right, (R.Top + R.Bottom) / 2);
+  Pts[5] := TPointF.Create(R.Right, R.Bottom);
+  Pts[6] := TPointF.Create((R.Left + R.Right) / 2, R.Bottom);
+  Pts[7] := TPointF.Create(R.Left, R.Bottom);
+  Pts[8] := TPointF.Create(R.Left, (R.Top + R.Bottom) / 2);
+  for I := 1 to 8 do
+    if (Abs(X - Pts[I].X) <= Slop) and (Abs(Y - Pts[I].Y) <= Slop) then
+      Exit(I);
+  if R.Contains(TPointF.Create(X, Y)) then
+    Result := 0;
+end;
+
+procedure TFilePreview.VidCropPaint(Sender: TObject; Canvas: TCanvas);
+var
+  Host, Img, Crop: TRectF;
+  I: Integer;
+  Pts: array[1..8] of TPointF;
+  G: Single;
+begin
+  if not FVidCropping or not Assigned(FVidCropPaint) then
+    Exit;
+  Host := FVidCropPaint.LocalRect;
+  Img := VidPictureRect;
+  if Img.Width < 2 then
+    Exit;
+  Crop := TRectF.Create(
+    Img.Left + FVidCropNorm.Left * Img.Width,
+    Img.Top + FVidCropNorm.Top * Img.Height,
+    Img.Left + FVidCropNorm.Right * Img.Width,
+    Img.Top + FVidCropNorm.Bottom * Img.Height);
+  Canvas.Fill.Kind := TBrushKind.Solid;
+  Canvas.Fill.Color := $8C000000;
+  Canvas.FillRect(TRectF.Create(Host.Left, Host.Top, Host.Right, Crop.Top), 0, 0, [], 1);
+  Canvas.FillRect(TRectF.Create(Host.Left, Crop.Bottom, Host.Right, Host.Bottom), 0, 0, [], 1);
+  Canvas.FillRect(TRectF.Create(Host.Left, Crop.Top, Crop.Left, Crop.Bottom), 0, 0, [], 1);
+  Canvas.FillRect(TRectF.Create(Crop.Right, Crop.Top, Host.Right, Crop.Bottom), 0, 0, [], 1);
+  if (Crop.Width > 8) and (Crop.Height > 8) then
+  begin
+    Canvas.Stroke.Kind := TBrushKind.Solid;
+    Canvas.Stroke.Color := $66FFFFFF;
+    Canvas.Stroke.Thickness := 1;
+    for I := 1 to 2 do
+    begin
+      G := Crop.Left + Crop.Width * I / 3;
+      Canvas.DrawLine(TPointF.Create(G, Crop.Top), TPointF.Create(G, Crop.Bottom), 1);
+      G := Crop.Top + Crop.Height * I / 3;
+      Canvas.DrawLine(TPointF.Create(Crop.Left, G), TPointF.Create(Crop.Right, G), 1);
+    end;
+  end;
+  Canvas.Stroke.Kind := TBrushKind.Solid;
+  Canvas.Stroke.Color := FColors.SelectionColor;
+  Canvas.Stroke.Thickness := 2;
+  Canvas.DrawRect(Crop, 0, 0, [], 1);
+  Pts[1] := TPointF.Create(Crop.Left, Crop.Top);
+  Pts[2] := TPointF.Create((Crop.Left + Crop.Right) / 2, Crop.Top);
+  Pts[3] := TPointF.Create(Crop.Right, Crop.Top);
+  Pts[4] := TPointF.Create(Crop.Right, (Crop.Top + Crop.Bottom) / 2);
+  Pts[5] := TPointF.Create(Crop.Right, Crop.Bottom);
+  Pts[6] := TPointF.Create((Crop.Left + Crop.Right) / 2, Crop.Bottom);
+  Pts[7] := TPointF.Create(Crop.Left, Crop.Bottom);
+  Pts[8] := TPointF.Create(Crop.Left, (Crop.Top + Crop.Bottom) / 2);
+  Canvas.Fill.Color := FColors.SelectionColor;
+  for I := 1 to 8 do
+  begin
+    G := 4;
+    Canvas.FillRect(TRectF.Create(
+      EnsureRange(Pts[I].X - G, Img.Left, Img.Right - G * 2),
+      EnsureRange(Pts[I].Y - G, Img.Top, Img.Bottom - G * 2),
+      EnsureRange(Pts[I].X - G, Img.Left, Img.Right - G * 2) + G * 2,
+      EnsureRange(Pts[I].Y - G, Img.Top, Img.Bottom - G * 2) + G * 2),
+      1, 1, AllCorners, 1);
+  end;
+end;
+
+procedure TFilePreview.VidCropDbl(Sender: TObject);
+begin
+  if FVidCropping then
+    VidApplyClick(Sender);
+end;
+
+procedure TFilePreview.VidCropDown(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Single);
+begin
+  if not FVidCropping or (Button <> TMouseButton.mbLeft) then
+    Exit;
+  if ssDouble in Shift then
+  begin
+    VidApplyClick(Sender);
+    Exit;
+  end;
+  FVidCropDrag := VidCropHit(X, Y);
+  if FVidCropDrag < 0 then
+    Exit;
+  FVidCropLast := TPointF.Create(X, Y);
+  if Assigned(FVidCropPaint) and Assigned(FVidCropPaint.Root) then
+    FVidCropPaint.Root.Captured := FVidCropPaint;
+end;
+
+procedure TFilePreview.VidCropMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+var
+  Img: TRectF;
+  NX, NY, DW, DH, PixAspect, NormAspect, BW, BH: Single;
+
+  procedure PlaceLocked;
+  var
+    L0, T0, R0, B0, W, H, CX, CY: Single;
+  begin
+    L0 := FVidCropNorm.Left;
+    T0 := FVidCropNorm.Top;
+    R0 := FVidCropNorm.Right;
+    B0 := FVidCropNorm.Bottom;
+    case FVidCropDrag of
+      1:
+        begin
+          W := EnsureRange(R0 - NX, 0.02, R0);
+          H := W / NormAspect;
+          if B0 - H < 0 then
+          begin
+            H := EnsureRange(B0, 0.02, 1);
+            W := Min(H * NormAspect, R0);
+            H := W / NormAspect;
+          end;
+          FVidCropNorm := TRectF.Create(R0 - W, B0 - H, R0, B0);
+        end;
+      3:
+        begin
+          W := EnsureRange(NX - L0, 0.02, 1 - L0);
+          H := W / NormAspect;
+          if B0 - H < 0 then
+          begin
+            H := EnsureRange(B0, 0.02, 1);
+            W := Min(H * NormAspect, 1 - L0);
+            H := W / NormAspect;
+          end;
+          FVidCropNorm := TRectF.Create(L0, B0 - H, L0 + W, B0);
+        end;
+      5:
+        begin
+          W := EnsureRange(NX - L0, 0.02, 1 - L0);
+          H := W / NormAspect;
+          if T0 + H > 1 then
+          begin
+            H := EnsureRange(1 - T0, 0.02, 1);
+            W := Min(H * NormAspect, 1 - L0);
+            H := W / NormAspect;
+          end;
+          FVidCropNorm := TRectF.Create(L0, T0, L0 + W, T0 + H);
+        end;
+      7:
+        begin
+          W := EnsureRange(R0 - NX, 0.02, R0);
+          H := W / NormAspect;
+          if T0 + H > 1 then
+          begin
+            H := EnsureRange(1 - T0, 0.02, 1);
+            W := Min(H * NormAspect, R0);
+            H := W / NormAspect;
+          end;
+          FVidCropNorm := TRectF.Create(R0 - W, T0, R0, T0 + H);
+        end;
+      2:
+        begin
+          H := EnsureRange(B0 - NY, 0.02, B0);
+          W := H * NormAspect;
+          if W > 1 then
+          begin
+            W := 1;
+            H := Min(W / NormAspect, B0);
+            W := H * NormAspect;
+          end;
+          CX := (L0 + R0) / 2;
+          CX := EnsureRange(CX, W / 2, 1 - W / 2);
+          FVidCropNorm := TRectF.Create(CX - W / 2, B0 - H, CX + W / 2, B0);
+        end;
+      6:
+        begin
+          H := EnsureRange(NY - T0, 0.02, 1 - T0);
+          W := H * NormAspect;
+          if W > 1 then
+          begin
+            W := 1;
+            H := Min(W / NormAspect, 1 - T0);
+            W := H * NormAspect;
+          end;
+          CX := (L0 + R0) / 2;
+          CX := EnsureRange(CX, W / 2, 1 - W / 2);
+          FVidCropNorm := TRectF.Create(CX - W / 2, T0, CX + W / 2, T0 + H);
+        end;
+      8:
+        begin
+          W := EnsureRange(R0 - NX, 0.02, R0);
+          H := W / NormAspect;
+          if H > 1 then
+          begin
+            H := 1;
+            W := Min(H * NormAspect, R0);
+            H := W / NormAspect;
+          end;
+          CY := (T0 + B0) / 2;
+          CY := EnsureRange(CY, H / 2, 1 - H / 2);
+          FVidCropNorm := TRectF.Create(R0 - W, CY - H / 2, R0, CY + H / 2);
+        end;
+      4:
+        begin
+          W := EnsureRange(NX - L0, 0.02, 1 - L0);
+          H := W / NormAspect;
+          if H > 1 then
+          begin
+            H := 1;
+            W := Min(H * NormAspect, 1 - L0);
+            H := W / NormAspect;
+          end;
+          CY := (T0 + B0) / 2;
+          CY := EnsureRange(CY, H / 2, 1 - H / 2);
+          FVidCropNorm := TRectF.Create(L0, CY - H / 2, L0 + W, CY + H / 2);
+        end;
+    end;
+  end;
+
+begin
+  if (FVidCropDrag < 0) or not FVidCropping then
+    Exit;
+  Img := VidPictureRect;
+  if Img.Width < 2 then
+    Exit;
+  NX := EnsureRange((X - Img.Left) / Img.Width, 0, 1);
+  NY := EnsureRange((Y - Img.Top) / Img.Height, 0, 1);
+  if FVidCropDrag = 0 then
+  begin
+    DW := FVidCropNorm.Width;
+    DH := FVidCropNorm.Height;
+    FVidCropNorm.Left := EnsureRange(FVidCropNorm.Left + (X - FVidCropLast.X) / Img.Width, 0, 1 - DW);
+    FVidCropNorm.Top := EnsureRange(FVidCropNorm.Top + (Y - FVidCropLast.Y) / Img.Height, 0, 1 - DH);
+    FVidCropNorm.Right := FVidCropNorm.Left + DW;
+    FVidCropNorm.Bottom := FVidCropNorm.Top + DH;
+  end
+  else if FVidCropRatio <> 0 then
+  begin
+    case FVidCropRatio of
+      1: PixAspect := 9 / 16;
+      2: PixAspect := 2 / 3;
+      3: PixAspect := 3 / 4;
+      4: PixAspect := 1;
+      5: PixAspect := 4 / 3;
+      6: PixAspect := 3 / 2;
+      7: PixAspect := 16 / 9;
+      8:
+        if Assigned(FVidStill) and (FVidStill.Bitmap.Width > 0) and
+           (FVidStill.Bitmap.Height > 0) then
+          PixAspect := FVidStill.Bitmap.Width / FVidStill.Bitmap.Height
+        else
+          PixAspect := 1;
+    else
+      PixAspect := 1;
+    end;
+    if PixAspect < 0.001 then
+      PixAspect := 1;
+    BW := 1;
+    BH := 1;
+    if Assigned(FVidStill) and (FVidStill.Bitmap.Width > 0) then
+    begin
+      BW := FVidStill.Bitmap.Width;
+      BH := FVidStill.Bitmap.Height;
+    end;
+    NormAspect := PixAspect * BH / BW;
+    if NormAspect < 0.001 then
+      NormAspect := 1;
+    PlaceLocked;
+  end
+  else
+  begin
+    if FVidCropDrag in [1, 7, 8] then
+      FVidCropNorm.Left := Min(NX, FVidCropNorm.Right - 0.02);
+    if FVidCropDrag in [1, 2, 3] then
+      FVidCropNorm.Top := Min(NY, FVidCropNorm.Bottom - 0.02);
+    if FVidCropDrag in [3, 4, 5] then
+      FVidCropNorm.Right := Max(NX, FVidCropNorm.Left + 0.02);
+    if FVidCropDrag in [5, 6, 7] then
+      FVidCropNorm.Bottom := Max(NY, FVidCropNorm.Top + 0.02);
+    FVidCropNorm.Left := EnsureRange(FVidCropNorm.Left, 0, 1);
+    FVidCropNorm.Top := EnsureRange(FVidCropNorm.Top, 0, 1);
+    FVidCropNorm.Right := EnsureRange(FVidCropNorm.Right, 0, 1);
+    FVidCropNorm.Bottom := EnsureRange(FVidCropNorm.Bottom, 0, 1);
+  end;
+  FVidCropLast := TPointF.Create(X, Y);
+  if Assigned(FVidCropPaint) then
+    FVidCropPaint.Repaint;
+end;
+
+procedure TFilePreview.VidCropUp(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Single);
+begin
+  FVidCropDrag := -1;
+  if Assigned(FVidCropPaint) and Assigned(FVidCropPaint.Root) and
+     Assigned(FVidCropPaint.Root.Captured) and
+     (FVidCropPaint.Root.Captured.GetObject = FVidCropPaint) then
+    FVidCropPaint.Root.Captured := nil;
+end;
+
+function TFilePreview.CtrlScreenRect(ACtrl: TControl): TRectF;
+var
+  Form: TCommonCustomForm;
+  R: TRectF;
+begin
+  Result := TRectF.Empty;
+  if (ACtrl = nil) or not Assigned(Root) or not (Root.GetObject is TCommonCustomForm) then
+    Exit;
+  Form := TCommonCustomForm(Root.GetObject);
+  R := ACtrl.AbsoluteRect;
+  Result.TopLeft := Form.ClientToScreen(R.TopLeft);
+  Result.BottomRight := Form.ClientToScreen(R.BottomRight);
+end;
+
 procedure TFilePreview.ApplyTheme(const AColors: TThemeColors);
+var
+  I: Integer;
 begin
   FColors := AColors;
   { Mica/Acrylic: фон просмотра без собственной плашки, чтобы не смешивать
@@ -15142,6 +16925,36 @@ begin
     FToast.TextSettings.FontColor := AColors.TextColor;
   if Assigned(FBtnPlay) then
     FBtnPlay.ApplyTheme(AColors);
+  if Assigned(FBtnVolume) then
+    FBtnVolume.ApplyTheme(AColors);
+  if Assigned(FBtnVidEdit) then
+    FBtnVidEdit.ApplyTheme(AColors);
+  if Assigned(FBtnVCrop) then
+    FBtnVCrop.ApplyTheme(AColors);
+  if Assigned(FBtnVFlipH) then
+    FBtnVFlipH.ApplyTheme(AColors);
+  if Assigned(FBtnVFlipV) then
+    FBtnVFlipV.ApplyTheme(AColors);
+  if Assigned(FBtnVRot) then
+    FBtnVRot.ApplyTheme(AColors);
+  if Assigned(FBtnVReset) then
+    FBtnVReset.ApplyTheme(AColors);
+  if Assigned(FBtnVApply) then
+    FBtnVApply.ApplyTheme(AColors);
+  for I := 0 to High(FVidRatioBtns) do
+    if Assigned(FVidRatioBtns[I]) then
+      FVidRatioBtns[I].ApplyTheme(AColors);
+  if Assigned(FTrimTipHost) then
+    FTrimTipHost.Fill.Color := AColors.CardBackground;
+  if Assigned(FTrimTipText) then
+    FTrimTipText.TextSettings.FontColor := AColors.TextColor;
+  if Assigned(FVolPop) then
+  begin
+    FVolPop.Fill.Color := AColors.CardBackground;
+    FVolPop.Stroke.Color := AColors.CardStroke;
+  end;
+  if Assigned(FVolTrack) then
+    FVolTrack.Repaint;
   if Assigned(FBtnSaveClip) then
     FBtnSaveClip.ApplyTheme(AColors);
   if Assigned(FBtnSaveFrame) then

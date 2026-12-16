@@ -1353,20 +1353,19 @@ begin
            NoteShellWork(ADone, ATotal);
          end) or not DeleteTargetRemains(ASrc) then
       Step := ddsGone
-    else if (GetFileOpMode <> fomExplorer) and IsSharingDeleteCode(Code) then
+    else if GetFileOpMode <> fomExplorer then
     begin
       if DeleteSharingTree(ASrc, FPermanent, Fails) then
         Step := ddsGone
-      else
+      else if Length(Fails) > 0 then
       begin
         { Скасування цього файла. Решта пакета йде далі. }
-        if Length(Fails) = 0 then
-          NoteError(ASrc, DiskDeleteFailText(Code, FPermanent))
-        else
-          for I := 0 to High(Fails) do
-            NoteError(Fails[I].Path, Fails[I].Error);
+        for I := 0 to High(Fails) do
+          NoteError(Fails[I].Path, Fails[I].Error);
         Exit;
-      end;
+      end
+      else
+        Step := AfterSilentDiskDelete(ASrc, FPermanent, Code, Err);
     end
     else
       Step := AfterSilentDiskDelete(ASrc, FPermanent, Code, Err);

@@ -108,7 +108,7 @@ function AfterSilentDiskDelete(const APath: string; APermanent: Boolean;
   ACode: Cardinal; out AError: string): TDiskDeleteStep;
 function DiskDeleteFailText(ACode: Cardinal; APermanent: Boolean): string;
 function IsSharingDeleteCode(ACode: Cardinal): Boolean;
-{ 32/33: діалог на файл, що не віддався. True — шляху вже немає.
+{ Діалог на файл, що лишився. True — шляху вже немає.
   Скасування лишає цей файл в AFails і не зупиняє сусідів. }
 function DeleteSharingTree(const APath: string; APermanent: Boolean;
   out AFails: TArray<TDeleteFail>): Boolean;
@@ -616,7 +616,7 @@ end;
 function DiskDeleteIsNetwork(const APath: string): Boolean;
 var
   Root, Unc: string;
-  Kind: UINT;
+  Kind: Cardinal;
 begin
   Result := False;
   if APath = '' then
@@ -626,7 +626,11 @@ begin
   if (Length(APath) < 2) or (APath[2] <> ':') then
     Exit;
   Root := UpCase(APath[1]) + ':\';
-  Kind := GetDriveType(PChar(Root));
+  if not DriveTypeCached(Root, Kind) then
+  begin
+    EnsureDriveTypeAsync(Root);
+    Exit(True);
+  end;
   if Kind = DRIVE_REMOTE then
     Exit(True);
   { Таблица подключений, без похода на шару. Пустой UNC — не сеть. }
@@ -1134,6 +1138,35 @@ begin
 {$ENDIF}
 end;
 
+{$IFDEF MSWINDOWS}
+function DeleteLockPath(const APath: string): Boolean;
+begin
+  { Локальний диск. Мережа і кошик як шлях сюди не входять. }
+  Result := CanShellDiskPath(APath) and IsWin32FsPath(APath) and
+    not IsVibeNetworkPath(APath) and not DiskDeleteIsNetwork(APath) and
+    not IsRecycleBinPath(APath) and not IsRecycleItemPath(APath);
+end;
+
+function ProbeShareCode(const APath: string): Cardinal;
+var
+  H: THandle;
+  Path: string;
+begin
+  { Не видаляє. Ексклюзивне відкриття дає 32/33, якщо файл справді зайнятий.
+    Код оболонки часто інший. $00200000 — не йти за посиланням на мережу. }
+  Result := 0;
+  Path := ExcludeTrailingPathDelimiter(APath);
+  if Path = '' then
+    Exit;
+  H := CreateFile(PChar(Path), GENERIC_READ, 0, nil, OPEN_EXISTING,
+    FILE_FLAG_BACKUP_SEMANTICS or $00200000, 0);
+  if H = INVALID_HANDLE_VALUE then
+    Result := GetLastError
+  else
+    CloseHandle(H);
+end;
+{$ENDIF}
+
 function DeleteSharingTree(const APath: string; APermanent: Boolean;
   out AFails: TArray<TDeleteFail>): Boolean;
 {$IFDEF MSWINDOWS}
@@ -1216,11 +1249,12 @@ var
       Code := 0;
       if TrySilentDiskDelete(P, APermanent, Code) or not DeleteTargetRemains(P) then
         Exit(True);
-      if not IsSharingDeleteCode(Code) then
-      begin
-        AddFail(P, DiskDeleteFailText(Code, APermanent));
+      if not DeleteLockPath(P) then
         Exit(False);
-      end;
+      { Оболонка на зайнятому файлі часто віддає не 32 і не 33.
+        Проба дає код, який FileLockOffer приймає. Чужий код він відсіє сам. }
+      if not IsSharingDeleteCode(Code) then
+        Code := ProbeShareCode(P);
       Choice := FileLockOffer(P, Code);
       case Choice of
         flcRetry:
@@ -1231,7 +1265,6 @@ var
             Exit(False);
           end;
       else
-        AddFail(P, DiskDeleteFailText(Code, APermanent));
         Exit(False);
       end;
     end;
@@ -1240,6 +1273,10 @@ var
 begin
   SetLength(AFails, 0);
   if GetFileOpMode = fomExplorer then
+    Exit(False);
+  if not DeleteTargetRemains(APath) then
+    Exit(True);
+  if not DeleteLockPath(APath) then
     Exit(False);
   Seen := TDictionary<string, Boolean>.Create;
   try
@@ -1464,15 +1501,14 @@ var
     Fails: TArray<TDeleteFail>;
   begin
     Result := False;
-    if (GetFileOpMode = fomExplorer) or not IsSharingDeleteCode(ACode) then
+    if GetFileOpMode = fomExplorer then
+      Exit;
+    if not DeleteTargetRemains(APath) or not DeleteLockPath(APath) then
       Exit;
     if DeleteSharingTree(APath, APermanent, Fails) then
       Exit(True);
     if Length(Fails) > 0 then
-      FailOs(ACode, Fails[0].Error + sLineBreak + '[' + Fails[0].Path + ']')
-    else
-      FailOs(ACode, DiskDeleteFailText(ACode, APermanent) + sLineBreak +
-        '[' + APath + ']');
+      FailOs(ACode, Fails[0].Error + sLineBreak + '[' + Fails[0].Path + ']');
   end;
   {$ENDIF}
 begin
@@ -2310,17 +2346,17 @@ begin
     Code := 0;
     if TrySilentDiskDelete(P, APermanent, Code) or not DeleteTargetRemains(P) then
       Continue;
-    if (GetFileOpMode <> fomExplorer) and IsSharingDeleteCode(Code) then
+    if GetFileOpMode <> fomExplorer then
     begin
       if DeleteSharingTree(P, APermanent, Fails) then
         Continue;
-      if Length(Fails) = 0 then
-        NoteDiskFail(DiskDeleteFailText(Code, APermanent), APermanent, AFirst)
-      else
+      if Length(Fails) > 0 then
+      begin
         for I := 0 to High(Fails) do
           NoteDiskFail(ExtractFileName(Fails[I].Path) + ': ' + Fails[I].Error,
             APermanent, AFirst);
-      Continue;
+        Continue;
+      end;
     end;
     Step := AfterSilentDiskDelete(P, APermanent, Code, Err);
     case Step of

@@ -136,6 +136,7 @@ end;
 function LockPathOk(const APath: string): Boolean;
 var
   Path, Root: string;
+  DT: Cardinal;
 begin
   Result := False;
   Path := APath;
@@ -152,7 +153,12 @@ begin
   if (Length(Path) < 2) or (Path[2] <> ':') then
     Exit;
   Root := UpCase(Path[1]) + ':\';
-  if GetDriveType(PChar(Root)) = DRIVE_REMOTE then
+  if not DriveTypeCached(Root, DT) then
+  begin
+    EnsureDriveTypeAsync(Root);
+    Exit;
+  end;
+  if DT = DRIVE_REMOTE then
     Exit;
   Result := True;
 end;

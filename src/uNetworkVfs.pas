@@ -182,6 +182,7 @@ implementation
 
 uses
   Winapi.Windows,
+  Winapi.ActiveX,
   Winapi.Winsock,
   Winapi.IpHlpApi,
   System.StrUtils,
@@ -245,6 +246,23 @@ type
     procedure BeginWork(ASender: TObject; AWorkMode: TWorkMode; AWorkCountMax: Int64);
     procedure Work(ASender: TObject; AWorkMode: TWorkMode; AWorkCount: Int64);
   end;
+
+{ WNet з потоку пулу (MTA) переїжджає в STA головного вікна і тримає UI,
+  поки провайдер мережі не відповість. Свій STA цього не робить. }
+procedure RunNetSta(const AWork: TProc);
+var
+  Hr: HResult;
+begin
+  if not Assigned(AWork) then
+    Exit;
+  Hr := CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
+  try
+    AWork();
+  finally
+    if (Hr = S_OK) or (Hr = S_FALSE) then
+      CoUninitialize;
+  end;
+end;
 
 function CleanError(const AMessage: string): string;
 var
@@ -773,13 +791,17 @@ begin
       Thr := TThread.CreateAnonymousThread(
         procedure
         begin
-          try
-            AWork();
-          except
-            on E: Exception do
-              if AJob.Error = '' then
-                AJob.Error := CleanError(E.Message);
-          end;
+          RunNetSta(
+            procedure
+            begin
+              try
+                AWork();
+              except
+                on E: Exception do
+                  if AJob.Error = '' then
+                    AJob.Error := CleanError(E.Message);
+              end;
+            end);
         end);
       Thr.FreeOnTerminate := False;
       Thr.Start;
@@ -43314,7 +43336,9 @@ begin
   OnDone := AOnDone;
   Job := TNetJob.Create(FSlot, FSlot.NextGen);
   FJob := Job;
-  FTask := TTask.Run(
+  { Не TTask: потік пулу вже MTA, і WNet тоді виконується в UI. }
+  FTask := nil;
+  TThread.CreateAnonymousThread(
     procedure
     var
       Gen: Integer;
@@ -43322,31 +43346,35 @@ begin
       Visited: TStringList;
       Err: string;
     begin
-      Err := '';
-      Gen := Job.Gen;
-      Slot := Job.Slot;
-      Visited := TStringList.Create;
-      Visited.CaseSensitive := False;
-      try
-        try
-          WalkClassic(Job, Slot, Gen, OnRow, Visited, nil, 0);
-        except
-          on E: Exception do
-            if Err = '' then
-              Err := CleanError(E.Message);
-        end;
-      finally
-        Visited.Free;
-      end;
-      if Assigned(OnDone) then
-        TThread.Queue(nil,
-          procedure
-          begin
-            if (Slot <> nil) and not Slot.Accept(Gen) then
-              Exit;
-            OnDone(Err);
-          end);
-    end);
+      RunNetSta(
+        procedure
+        begin
+          Err := '';
+          Gen := Job.Gen;
+          Slot := Job.Slot;
+          Visited := TStringList.Create;
+          Visited.CaseSensitive := False;
+          try
+            try
+              WalkClassic(Job, Slot, Gen, OnRow, Visited, nil, 0);
+            except
+              on E: Exception do
+                if Err = '' then
+                  Err := CleanError(E.Message);
+            end;
+          finally
+            Visited.Free;
+          end;
+          if Assigned(OnDone) then
+            TThread.Queue(nil,
+              procedure
+              begin
+                if (Slot <> nil) and not Slot.Accept(Gen) then
+                  Exit;
+                OnDone(Err);
+              end);
+        end);
+    end).Start;
 end;
 
 procedure BindNetworkBrowse(AFs: TNetworkFileSystem; const APath: string;

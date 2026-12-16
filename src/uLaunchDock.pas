@@ -304,7 +304,7 @@ begin
     Exit(dkSeparator);
   { .grok и .gemini — папки. ExtractFileExt видит точку и считает их файлом. }
   Local := True;
-  if (Length(APath) >= 2) and (APath[1] = '\') and (APath[2] = '\') then
+  if IsUncPath(APath) or IsVibeNetworkPath(APath) then
     Local := False
   else
   begin
@@ -314,8 +314,13 @@ begin
       if Root[Length(Root)] <> '\' then
         Root := Root + '\';
       {$IFDEF MSWINDOWS}
-      DT := GetDriveType(PChar(Root));
-      if DT = DRIVE_REMOTE then
+      if not DriveTypeCached(Root, DT) then
+      begin
+        EnsureDriveTypeAsync(Root);
+        Local := False;
+      end
+      else if (DT = DRIVE_REMOTE) or (DT = DRIVE_NO_ROOT_DIR) or
+              (DT = DRIVE_UNKNOWN) then
         Local := False;
       {$ENDIF}
     end;
@@ -359,18 +364,23 @@ var
   DT: Cardinal;
 {$ENDIF}
 begin
-  Result := IsUncPath(APath);
-{$IFDEF MSWINDOWS}
+  Result := IsUncPath(APath) or IsVibeNetworkPath(APath);
   if Result then
     Exit;
+{$IFDEF MSWINDOWS}
   Root := ExtractFileDrive(APath);
   if Root = '' then
     Exit(False);
   if Root[Length(Root)] <> '\' then
     Root := Root + '\';
-  DT := GetDriveType(PChar(Root));
-  { Только сетевые диски — removable/CD не считаем remote (иначе лишние задержки). }
-  Result := DT = DRIVE_REMOTE;
+  if not DriveTypeCached(Root, DT) then
+  begin
+    { GetDriveType на мёртвой шаре не возвращается и держит UI. }
+    EnsureDriveTypeAsync(Root);
+    Exit(True);
+  end;
+  { Отключённая шара часто кэшируется как «нет корня», не как DRIVE_REMOTE. }
+  Result := (DT = DRIVE_REMOTE) or (DT = DRIVE_NO_ROOT_DIR) or (DT = DRIVE_UNKNOWN);
 {$ENDIF}
 end;
 
@@ -2370,7 +2380,7 @@ begin
 {$ENDIF}
         try
           Local := not Job.Remote;
-          { Локально — быстрый Exists; сеть — extract сам отработает/упадёт. }
+          { Локально — быстрый Exists. Сеть не трогаем: extract держит редиректор. }
           if IsRecycleBinPath(Job.Path) then
             Ok := True
           else if Local then
@@ -2380,7 +2390,23 @@ begin
           Job.Broken := False;
           Job.CacheName := '';
           Job.WantMark := False;
-          if Local and not Ok then
+          if not Local and not IsRecycleBinPath(Job.Path) then
+          begin
+            if ((Job.Kind = dkFolder) and
+                GetStockIconRaw(SIID_SERVERSHARE, Pix, W, H, 256) and (W >= 16)) or
+               ((Job.Kind <> dkFolder) and
+                GetTypeIconRaw(ExtractFileExt(Job.Path), False, Pix, W, H, 256) and
+                (W >= 16)) then
+            begin
+              Job.Pixels := Pix;
+              Job.W := W;
+              Job.H := H;
+              Job.CacheName := DockCacheName(Job.Path);
+            end
+            else
+              Job.Broken := True;
+          end
+          else if Local and not Ok then
             Job.Broken := True
           else if ExtractDockJumboRaw(Job.Path, Job.Kind = dkFolder, Pix, W, H) and
                   (W >= 16) and (H >= 16) then
@@ -3087,6 +3113,7 @@ procedure TLaunchDock.OpenItem(ATile: TFmxObject);
 var
   Tile: TDockTile;
   Tick: Cardinal;
+  OpenPath: string;
 {$IFDEF MSWINDOWS}
   Rc: HINST;
 {$ENDIF}
@@ -3112,7 +3139,39 @@ begin
       if Assigned(FOnOpenFolder) then
         FOnOpenFolder(Self, Tile.ItemPath);
   else
-    if (not IsDockRemotePath(Tile.ItemPath)) and TDirectory.Exists(Tile.ItemPath) then
+    if IsDockRemotePath(Tile.ItemPath) then
+    begin
+{$IFDEF MSWINDOWS}
+      OpenPath := Tile.ItemPath;
+      TThread.CreateAnonymousThread(
+        procedure
+        var
+          Alive: Boolean;
+        begin
+          Alive := ProbeDirectoryOpen(OpenPath, 2500);
+          TThread.Queue(nil,
+            procedure
+            var
+              Rc2: HINST;
+            begin
+              if csDestroying in ComponentState then
+                Exit;
+              if not Alive then
+              begin
+                ShowToast(L('dock.badpath'));
+                Exit;
+              end;
+              Rc2 := ShellExecute(0, 'open', PChar(OpenPath), nil, nil, SW_SHOWNORMAL);
+              if NativeUInt(Rc2) <= 32 then
+                ShowToast(L('dock.badpath'));
+            end);
+        end).Start;
+{$ELSE}
+      if Assigned(FOnOpenFolder) then
+        FOnOpenFolder(Self, Tile.ItemPath);
+{$ENDIF}
+    end
+    else if TDirectory.Exists(Tile.ItemPath) then
     begin
       Tile.Kind := dkFolder;
       if Assigned(FOnOpenFolder) then
