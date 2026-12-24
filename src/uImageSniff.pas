@@ -7,7 +7,7 @@
 interface
 
 uses
-  System.SysUtils,
+  System.SysUtils, System.Types,
   {$IFDEF MSWINDOWS}Winapi.Windows,{$ENDIF}
   FMX.Graphics;
 
@@ -30,7 +30,11 @@ function LoadIcoFrames(const APath: string; out AFrames: TArray<TBitmap>;
 function SaveMultiIco(const ASource: TBitmap; const APath: string): Boolean;
 
 type
-  TImageSaveFormat = (isfPng, isfJpeg, isfWebp, isfBmp, isfIco);
+  TImageSaveFormat = (isfPng, isfJpeg, isfWebp, isfBmp, isfIco, isfPdf);
+
+{ Страница в пунктах: размер картинки, если влезает в A4, иначе A4 и картинка вписана. }
+procedure PdfFitPage(AWidth, AHeight: Single; out APageW, APageH: Single;
+  out ADest: TRectF);
 
 { Запись кадра без окна. Пакетный конвертер зовёт эту же функцию. }
 function SaveImage(const ABitmap: TBitmap; const APath: string;
@@ -881,6 +885,92 @@ begin
     end;
 end;
 
+procedure PdfFitPage(AWidth, AHeight: Single; out APageW, APageH: Single;
+  out ADest: TRectF);
+const
+  A4Short = 595.28;
+  A4Long = 841.89;
+var
+  MaxW, MaxH, Scale: Single;
+begin
+  if (AWidth < 1) or (AHeight < 1) then
+  begin
+    APageW := A4Short;
+    APageH := A4Long;
+    ADest := TRectF.Create(0, 0, APageW, APageH);
+    Exit;
+  end;
+  if AWidth >= AHeight then
+  begin
+    MaxW := A4Long;
+    MaxH := A4Short;
+  end
+  else
+  begin
+    MaxW := A4Short;
+    MaxH := A4Long;
+  end;
+  if (AWidth <= MaxW) and (AHeight <= MaxH) then
+  begin
+    APageW := AWidth;
+    APageH := AHeight;
+    ADest := TRectF.Create(0, 0, AWidth, AHeight);
+  end
+  else
+  begin
+    APageW := MaxW;
+    APageH := MaxH;
+    Scale := Min(MaxW / AWidth, MaxH / AHeight);
+    ADest := TRectF.Create(0, 0, AWidth * Scale, AHeight * Scale);
+    ADest.Offset((APageW - ADest.Width) / 2, (APageH - ADest.Height) / 2);
+  end;
+end;
+
+function SaveBitmapPdf(const ABitmap: TBitmap; const APath: string): Boolean;
+var
+  FS: TFileStream;
+  Doc: ISkDocument;
+  Canvas: ISkCanvas;
+  Img: ISkImage;
+  PageW, PageH: Single;
+  Dest: TRectF;
+begin
+  Result := False;
+  if not GlobalUseSkia or (ABitmap = nil) or (APath = '') then
+    Exit;
+  Img := ABitmap.ToSkImage;
+  if Img = nil then
+    Exit;
+  PdfFitPage(ABitmap.Width, ABitmap.Height, PageW, PageH, Dest);
+  FS := TFileStream.Create(APath, fmCreate);
+  try
+    try
+      Doc := TSkDocument.MakePDF(FS);
+      if Doc = nil then
+        Exit;
+      Canvas := Doc.BeginPage(PageW, PageH);
+      if Canvas = nil then
+        Exit;
+      Canvas.Clear(TAlphaColors.White);
+      Canvas.DrawImageRect(Img, Dest, TSkSamplingOptions.High);
+      Doc.EndPage;
+      Doc.Close;
+      Result := FS.Size > 32;
+    except
+      Result := False;
+    end;
+  finally
+    Canvas := nil;
+    Doc := nil;
+    FS.Free;
+    if not Result and TFile.Exists(APath) then
+      try
+        TFile.Delete(APath);
+      except
+      end;
+  end;
+end;
+
 function SaveImage(const ABitmap: TBitmap; const APath: string;
   AFormat: TImageSaveFormat; AQuality: Integer): Boolean;
 var
@@ -893,6 +983,8 @@ begin
   if (ABitmap = nil) or (ABitmap.Width < 1) or (ABitmap.Height < 1) or
      (APath = '') then
     Exit;
+  if AFormat = isfPdf then
+    Exit(SaveBitmapPdf(ABitmap, APath));
   if AFormat = isfIco then
     Exit(SaveMultiIco(ABitmap, APath));
   Flat := nil;

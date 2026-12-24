@@ -50,6 +50,7 @@ function IsListablePath(const APath: string): Boolean;
 function ParentOfBrowsablePath(const APath: string): string;
 function ResolveStartupTabPath(const APath: string): string;
 function NetworkFolderPath: string;
+function UniqueTempPath(const AName: string): string;
 function MaterializeFile(const APath: string; out ALocalPath: string): Boolean;
 { %TEMP%\TCClone: остатки прошлого сеанса. Пустую папку не трогает. }
 procedure ClearTcCloneTemp;

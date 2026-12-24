@@ -130,7 +130,6 @@ type
     procedure SetDropHotTile(ATile: TFmxObject);
     procedure ShowTipFor(ATile: TFmxObject);
     procedure HideTip;
-    procedure ShowToast(const AText: string);
     procedure ScheduleNotifyChanged;
     procedure NotifyChanged;
     procedure SaveTimerTick(Sender: TObject);
@@ -162,6 +161,7 @@ type
     destructor Destroy; override;
     procedure ApplyTheme(const AColors: TThemeColors);
     procedure ApplyLanguage;
+    procedure ShowToast(const AText: string);
     procedure ApplyDockOptions(AAlign: TDockAlign; AShowSeps: Boolean);
     procedure LoadItems(const APaths: TArray<string>; const AXs: TArray<Single>;
       const AKinds: TArray<Integer>; const ACaptions, AIcons: TArray<string>;

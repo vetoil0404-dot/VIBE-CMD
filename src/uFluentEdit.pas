@@ -15,7 +15,7 @@ uses
   uThemeManager, uFluentChrome, uLang;
 
 type
-  TFluentEditFill = (fefTransparent, fefSubtle, fefSolid);
+  TFluentEditFill = (fefTransparent, fefSubtle, fefSolid, fefInput);
 
   TFluentEdit = class(TRectangle)
   private
@@ -28,6 +28,7 @@ type
     FSelColor: TAlphaColor;
     FCaretColor: TAlphaColor;
     FFillMode: TFluentEditFill;
+    FWheelScroll: Boolean;
     FFontSize: Single;
     FPadX: Single;
     FSelecting: Boolean;
@@ -76,6 +77,7 @@ type
     property Text: string read FText write SetText;
     property FontSize: Single read FFontSize write SetFontSize;
     property FillMode: TFluentEditFill read FFillMode write SetFillMode;
+    property WheelScroll: Boolean read FWheelScroll write FWheelScroll;
     property OnChange: TNotifyEvent read FOnChange write FOnChange;
     property OnSubmit: TNotifyEvent read FOnSubmit write FOnSubmit;
     property OnCancel: TNotifyEvent read FOnCancel write FOnCancel;
@@ -105,6 +107,7 @@ begin
   XRadius := 4;
   YRadius := 4;
   FFillMode := fefTransparent;
+  FWheelScroll := True;
   Fill.Kind := TBrushKind.None;
   Stroke.Kind := TBrushKind.None;
   FFontSize := 13;
@@ -139,16 +142,28 @@ begin
       begin
         Fill.Kind := TBrushKind.Solid;
         Fill.Color := AColors.ControlFill;
+        Stroke.Kind := TBrushKind.None;
       end;
     fefSolid:
       begin
         Fill.Kind := TBrushKind.Solid;
         Fill.Color := AColors.AddressBackground;
+        Stroke.Kind := TBrushKind.None;
+      end;
+    fefInput:
+      begin
+        Fill.Kind := TBrushKind.Solid;
+        Fill.Color := AColors.ControlFill;
+        Stroke.Kind := TBrushKind.Solid;
+        Stroke.Color := AColors.ControlStroke;
+        Stroke.Thickness := 1;
       end;
   else
-    Fill.Kind := TBrushKind.None;
+    begin
+      Fill.Kind := TBrushKind.None;
+      Stroke.Kind := TBrushKind.None;
+    end;
   end;
-  Stroke.Kind := TBrushKind.None;
   Repaint;
 end;
 
@@ -166,7 +181,10 @@ begin
     Exit;
   FFillMode := AValue;
   if FFillMode = fefTransparent then
+  begin
     Fill.Kind := TBrushKind.None;
+    Stroke.Kind := TBrushKind.None;
+  end;
   Repaint;
 end;
 
@@ -487,13 +505,16 @@ procedure TFluentEdit.MouseWheel(Shift: TShiftState; WheelDelta: Integer;
 var
   MaxX: Single;
 begin
-  MaxX := MaxScrollX;
-  if MaxX > 0 then
+  if FWheelScroll then
   begin
-    FScrollX := EnsureRange(FScrollX - WheelDelta * 0.25, 0, MaxX);
-    Repaint;
-    Handled := True;
-    Exit;
+    MaxX := MaxScrollX;
+    if MaxX > 0 then
+    begin
+      FScrollX := EnsureRange(FScrollX - WheelDelta * 0.25, 0, MaxX);
+      Repaint;
+      Handled := True;
+      Exit;
+    end;
   end;
   inherited;
 end;

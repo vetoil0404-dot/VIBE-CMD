@@ -614,7 +614,11 @@ procedure TFluentComboBox.EditMouseWheel(Sender: TObject; Shift: TShiftState;
   WheelDelta: Integer; var Handled: Boolean);
 begin
   if not FPopup.IsOpen then
+  begin
+    if Assigned(FOnClosedWheel) then
+      FOnClosedWheel(Self, Shift, WheelDelta, Handled);
     Exit;
+  end;
   if WheelDelta > 0 then
   begin
     if FScroll > 0 then

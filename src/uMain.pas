@@ -397,6 +397,8 @@ type
 var
   MainForm: TMainForm;
   GHookForm: TMainForm;
+  { Предыдущая СКМ ушла в контрол, а не в быстрый просмотр. }
+  GMiddlePassthrough: Boolean;
 
 procedure NoteAppStart;
 function TryActivateRunningInstance: Boolean;
@@ -420,7 +422,7 @@ const
   LAUNCH_PATH_CHARS = 2048;
   TITLEBAR_HEIGHT = 40;
   CAPTION_BTN_W = 47;
-  APP_VERSION_FALLBACK = '1.0.4';
+  APP_VERSION_FALLBACK = '1.0.6';
   VIBE_NEON = $FF00D4FF;
   VIBE_MONO_FONT = 'Cascadia Mono';
   ICON_CHROME_MIN = #$E921;
@@ -1650,6 +1652,30 @@ begin
   Result := R.R or (R.G shl 8) or (R.B shl 16);
 end;
 
+function MiddleButtonStaysWithControl: Boolean;
+var
+  Hit: IControl;
+  Origin, Obj: TFmxObject;
+begin
+  { Поле ввода не переключает просмотр. Увеличенная картинка оставляет СКМ себе. }
+  Result := False;
+  if (GHookForm = nil) or (csDestroying in GHookForm.ComponentState) then
+    Exit;
+  Hit := GHookForm.ObjectAtPoint(Screen.MousePos);
+  if Hit = nil then
+    Exit;
+  Origin := Hit.GetObject;
+  Obj := Origin;
+  while Obj <> nil do
+  begin
+    if (Obj is TFluentEdit) or (Obj is TFluentComboBox) then
+      Exit(True);
+    if Obj is TFilePreview then
+      Exit(TFilePreview(Obj).TakesMiddleButton(Origin));
+    Obj := Obj.Parent;
+  end;
+end;
+
 function FrameWndProc(hWnd: HWND; Msg: UINT; wParam: WPARAM; lParam: LPARAM): LRESULT; stdcall;
 const
   XBTN_BACK = 1;
@@ -1852,6 +1878,24 @@ begin
         if (XBtn = XBTN_BACK) or (XBtn = XBTN_FORWARD) then
           Exit(1);
       end;
+    { СКМ дублирует Ctrl+Q. Двойной щелчок не переключает второй раз. }
+    WM_MBUTTONDOWN, WM_NCMBUTTONDOWN:
+      begin
+        GMiddlePassthrough := MiddleButtonStaysWithControl;
+        if not GMiddlePassthrough then
+        begin
+          TThread.ForceQueue(nil,
+            procedure
+            begin
+              if Assigned(GHookForm) then
+                GHookForm.TogglePanelQuickView;
+            end);
+          Exit(0);
+        end;
+      end;
+    WM_MBUTTONUP, WM_MBUTTONDBLCLK, WM_NCMBUTTONUP, WM_NCMBUTTONDBLCLK:
+      if not GMiddlePassthrough then
+        Exit(0);
     WM_APPCOMMAND:
       begin
         Cmd := HiWord(NativeUInt(lParam)) and $0FFF;
@@ -3730,6 +3774,7 @@ type
     Track: TRectangle;
     Fill: TRectangle;
     XBtn: TRectangle;
+    Encode: Boolean;
     Sweep: Single;
     SubShown: string;
     SubShift: Single;
@@ -3760,6 +3805,54 @@ begin
   Result := LCount(N, 'main.ops.one', 'main.ops.few', 'main.ops.many');
 end;
 
+function PillCount: Integer;
+begin
+  Result := FileOpHubCount + EncodeHubCount;
+end;
+
+function PillEncodeAt(AIndex: Integer): Boolean;
+begin
+  Result := AIndex >= FileOpHubCount;
+end;
+
+function PillView(AIndex: Integer): TFileOpJobView;
+var
+  E: TEncodeView;
+begin
+  if AIndex < FileOpHubCount then
+    Exit(FileOpHubView(AIndex));
+  E := EncodeHubView(AIndex - FileOpHubCount);
+  Result := Default(TFileOpJobView);
+  Result.Id := E.Id;
+  Result.Title := E.Name;
+  Result.Detail := E.Error;
+  Result.Percent := E.Percent;
+  Result.Danger := E.Failed;
+  Result.IconText := #$E74E;
+  if E.Failed then
+  begin
+    Result.State := jsFailed;
+    Result.PercentText := '';
+  end
+  else if E.Queued then
+  begin
+    Result.State := jsQueued;
+    Result.Indeterminate := True;
+    Result.PercentText := '';
+  end
+  else if E.Spin then
+  begin
+    Result.State := jsRunning;
+    Result.Indeterminate := True;
+    Result.PercentText := '';
+  end
+  else
+  begin
+    Result.State := jsRunning;
+    Result.PercentText := IntToStr(E.Percent) + '%';
+  end;
+end;
+
 type
   TPopupAccess = class(TPopup);
 
@@ -3769,8 +3862,17 @@ begin
 end;
 
 procedure TMainForm.OpTick(Sender: TObject);
+var
+  S: string;
 begin
   FileOpHubPumpViews;
+  S := EncodeHubTakeToast;
+  while S <> '' do
+  begin
+    if Assigned(FDock) then
+      FDock.ShowToast(S);
+    S := EncodeHubTakeToast;
+  end;
   RefreshOpUi;
 end;
 
@@ -3784,7 +3886,7 @@ begin
     SyncOpRows;
   if Application.Terminated or (csDestroying in ComponentState) then
     Exit;
-  if (FileOpHubCount = 0) and not (Assigned(FOpPop) and FOpPop.IsOpen) then
+  if (PillCount = 0) and not (Assigned(FOpPop) and FOpPop.IsOpen) then
     Exit;
   { Пилюля и строка в попапе. Очередь живых правок не даёт дойти WM_PAINT. }
   if Assigned(FOpPop) and FOpPop.IsOpen and FOpPop.HasPopupForm and
@@ -3867,9 +3969,9 @@ var
 begin
   if not Assigned(FOpPillArc) or not FOpPillArc.Visible then
     Exit;
-  if FileOpHubCount <> 1 then
+  if PillCount <> 1 then
     Exit;
-  V := FileOpHubView(0);
+  V := PillView(0);
   if V.Danger then
     Exit;
   R := TRectF.Create(2, 2, FOpPillArc.Width - 2, FOpPillArc.Height - 2);
@@ -3879,7 +3981,10 @@ begin
   Canvas.Fill.Kind := TBrushKind.None;
   if V.Indeterminate then
   begin
-    StartA := FileOpHubSpin;
+    if PillEncodeAt(0) then
+      StartA := (TThread.GetTickCount div 20) mod 360
+    else
+      StartA := FileOpHubSpin;
     Sweep := 90;
   end
   else
@@ -3911,6 +4016,8 @@ var
 begin
   if not (Sender is TFmxObject) then
     Exit;
+  if TFmxObject(Sender).TagString = 'e' then
+    Exit;
   Id := TFmxObject(Sender).Tag;
   if Assigned(FOpPop) then
     FOpPop.IsOpen := False;
@@ -3924,7 +4031,10 @@ begin
   if not (Sender is TFmxObject) then
     Exit;
   Id := TFmxObject(Sender).Tag;
-  FileOpHubDismiss(Id);
+  if TFmxObject(Sender).TagString = 'e' then
+    EncodeHubCancel(Id)
+  else
+    FileOpHubDismiss(Id);
   RefreshOpUi;
 end;
 
@@ -3934,13 +4044,13 @@ var
   MaxY: Single;
 begin
   Handled := True;
-  if FileOpHubCount <= 1 then
+  if PillCount <= 1 then
     Exit;
   if WheelDelta > 0 then
     FOpScrollY := FOpScrollY - 56
   else
     FOpScrollY := FOpScrollY + 56;
-  MaxY := FileOpHubCount * 56 - FOpViewH;
+  MaxY := PillCount * 56 - FOpViewH;
   if MaxY < 0 then
     MaxY := 0;
   if FOpScrollY < 0 then
@@ -4028,11 +4138,12 @@ var
 begin
   if not Assigned(FOpBody) or not Assigned(FOpRows) then
     Exit;
-  N := FileOpHubCount;
+  N := PillCount;
   Same := FOpRows.Count = N;
   if Same then
     for I := 0 to N - 1 do
-      if TOpRow(FOpRows[I]).Id <> FileOpHubView(I).Id then
+      if (TOpRow(FOpRows[I]).Id <> PillView(I).Id) or
+         (TOpRow(FOpRows[I]).Encode <> PillEncodeAt(I)) then
       begin
         Same := False;
         Break;
@@ -4047,9 +4158,10 @@ begin
     FOpRows.Clear;
     for I := 0 to N - 1 do
     begin
-      V := FileOpHubView(I);
+      V := PillView(I);
       R := TOpRow.Create;
       R.Id := V.Id;
+      R.Encode := PillEncodeAt(I);
       R.Box := TRectangle.Create(Self);
       R.Box.Parent := FOpBody;
       R.Box.Align := TAlignLayout.None;
@@ -4058,6 +4170,8 @@ begin
       R.Box.HitTest := True;
       R.Box.Cursor := crHandPoint;
       R.Box.Tag := V.Id;
+      if R.Encode then
+        R.Box.TagString := 'e';
       R.Box.OnClick := OpRowClick;
       R.Box.OnMouseEnter := OpRowEnter;
       R.Box.OnMouseLeave := OpRowLeave;
@@ -4121,6 +4235,8 @@ begin
       R.XBtn.HitTest := True;
       R.XBtn.Cursor := crHandPoint;
       R.XBtn.Tag := V.Id;
+      if R.Encode then
+        R.XBtn.TagString := 'e';
       R.XBtn.OnClick := OpRowCloseClick;
       XCap := TText.Create(Self);
       XCap.Parent := R.XBtn;
@@ -4161,7 +4277,7 @@ begin
     R := TOpRow(FOpRows[I]);
     if I > N - 1 then
       Continue;
-    V := FileOpHubView(I);
+    V := PillView(I);
     R.Box.SetBounds(0, I * RowH, BodyW, RowH);
     R.Ico.Text := V.IconText;
     R.Title.Text := V.Title;
@@ -4219,7 +4335,7 @@ var
   H, Room: Single;
   OpenRight: Boolean;
 begin
-  N := FileOpHubCount;
+  N := PillCount;
   if (N = 0) or not Assigned(FOpPop) or not Assigned(FOpPill) then
     Exit;
   FOpScrollY := 0;
@@ -4278,7 +4394,7 @@ var
 begin
   if not Assigned(FOpPill) then
     Exit;
-  N := FileOpHubCount;
+  N := PillCount;
   if N = 0 then
   begin
     if Assigned(FOpPop) and FOpPop.IsOpen then
@@ -4293,7 +4409,7 @@ begin
   BadN := 0;
   for I := 0 to N - 1 do
   begin
-    V := FileOpHubView(I);
+    V := PillView(I);
     if V.Danger then
       Inc(BadN)
     else if V.State = jsQueued then
@@ -4316,7 +4432,7 @@ begin
     FOpPillIcon.SetBounds(0, 0, FOpPill.Width, FOpPill.Height);
     if N = 1 then
     begin
-      V := FileOpHubView(0);
+      V := PillView(0);
       FOpPillIcon.Text := V.IconText;
       FOpPillIcon.TextSettings.Font.Family := FluentIconFamily;
       FOpPillIcon.TextSettings.Font.Size := 14;
@@ -4369,12 +4485,12 @@ begin
       FOpPill.Parent := Host;
     if (BadN > 0) and (N = 1) then
     begin
-      V := FileOpHubView(0);
+      V := PillView(0);
       Cap := V.Title;
     end
     else if N = 1 then
     begin
-      V := FileOpHubView(0);
+      V := PillView(0);
       Cap := V.Title;
       if V.PercentText <> '' then
         Cap := Cap + '  ' + V.PercentText;
@@ -4441,7 +4557,7 @@ begin
     FOpPillIcon.TextSettings.Font.Size := 14;
     FOpPillIcon.TextSettings.Font.Style := [];
     if N = 1 then
-      FOpPillIcon.Text := FileOpHubView(0).IconText
+      FOpPillIcon.Text := PillView(0).IconText
     else if BadN > 0 then
       FOpPillIcon.Text := '!'
     else
@@ -7476,6 +7592,7 @@ begin
   end
   else if (Key = vkQ) and (ssCtrl in Shift) then
   begin
+    { СКМ вызывает тот же TogglePanelQuickView из FrameWndProc. }
     TogglePanelQuickView;
     Key := 0;
   end

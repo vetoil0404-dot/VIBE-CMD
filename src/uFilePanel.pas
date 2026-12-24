@@ -8,7 +8,7 @@ uses
   {$ENDIF}
   System.IOUtils, System.SysUtils, System.Classes, System.Types, System.UITypes,
   System.Generics.Collections, System.Math, System.Math.Vectors, System.Masks, System.StrUtils,
-  System.Rtti, System.SyncObjs,
+  System.Rtti, System.SyncObjs, System.Messaging,
   FMX.Types, FMX.Controls, FMX.Forms, FMX.Objects, FMX.Layouts,
   FMX.StdCtrls, FMX.Graphics, FMX.Ani, FMX.Surfaces, FMX.Platform,
   FMX.TextLayout, FMX.Effects, FMX.ListBox,
@@ -163,6 +163,12 @@ type
     FHeaderPaint: TPaintBox;
     FHoverIndex: Integer;
     FDragReady: Boolean;
+    { Жест з неактивного вікна: MouseMove після активації кнопку вже не несе. }
+    FDragFromInactive: Boolean;
+    FWasInactive: Boolean;
+    FActivateFromInactive: Boolean;
+    FSawClickSinceActivate: Boolean;
+    FFormActivateTick: UInt64;
     FDragStart: TPointF;
     FDragPaths: TArray<string>;
     FBandArmed: Boolean;
@@ -649,6 +655,10 @@ type
     procedure StartOleExport;
     { SetDropHot / ApplyDrop — public для внешнего IDropTarget }
     procedure DragPollTimerTick(Sender: TObject);
+    procedure FormActivateMsg(const Sender: TObject; const M: TMessage);
+    function WindowJustActivated: Boolean;
+    procedure ArmInactiveDrag;
+    procedure PollInactiveDrag;
     function IsDragGiving: Boolean;
     function PointInOwnForm(const AScreen: TPointF): Boolean;
     function PanelAtScreen(const AScreen: TPointF): TFilePanel;
@@ -720,7 +730,7 @@ type
     procedure LoadWatchTick(Sender: TObject);
     procedure RetryLoadClick(Sender: TObject);
     procedure ApplyCursorAfterLoad(AList: uFileModel.TFileEntryList;
-      const ASelectPath: string; AKeepSel: Boolean);
+      const ASelectPath: string; AKeepSel: Boolean; const AKeepPath: string = '');
 
   protected
     function FindTarget(P: TPointF; const Data: TDragObject): IControl; override;
@@ -1170,6 +1180,11 @@ begin
   FColFs := 0;
   FDriveLast := TDictionary<string, string>.Create;
   FDragReady := False;
+  FDragFromInactive := False;
+  FWasInactive := False;
+  FActivateFromInactive := False;
+  FSawClickSinceActivate := True;
+  FFormActivateTick := 0;
   FBandArmed := False;
   FBandActive := False;
   FBandPressIdx := -1;
@@ -1252,6 +1267,10 @@ begin
   FDragPollTimer.Interval := 16;
   FDragPollTimer.Enabled := False;
   FDragPollTimer.OnTimer := DragPollTimerTick;
+  {$IFDEF MSWINDOWS}
+  TMessageManager.DefaultManager.SubscribeToMessage(TFormActivateMessage, FormActivateMsg);
+  TMessageManager.DefaultManager.SubscribeToMessage(TFormDeactivateMessage, FormActivateMsg);
+  {$ENDIF}
   FSelectScrollTimer := TTimer.Create(Self);
   FSelectScrollTimer.Interval := 45;
   FSelectScrollTimer.Enabled := False;
@@ -1272,6 +1291,10 @@ end;
 destructor TFilePanel.Destroy;
 begin
   FDestroying := True;
+  {$IFDEF MSWINDOWS}
+  TMessageManager.DefaultManager.Unsubscribe(TFormActivateMessage, FormActivateMsg);
+  TMessageManager.DefaultManager.Unsubscribe(TFormDeactivateMessage, FormActivateMsg);
+  {$ENDIF}
   StopPanelAnim;
   if Assigned(FWheelTimer) then
     FWheelTimer.Enabled := False;
@@ -8114,15 +8137,11 @@ begin
   if AKeepSelection then
   begin
     CaptureSelection(FKeepSelPaths, FKeepSelFocus);
-    if (FActiveTabIndex >= 0) and (FActiveTabIndex < FTabs.Count) then
-    begin
-      var TabCursor := FTabs[FActiveTabIndex].CursorPath;
-      if TabCursor <> '' then
-      begin
-        if (FKeepSelFocus = '') or ((FKeepSelFocus = #1) and (TabCursor <> #1)) then
-          FKeepSelFocus := TabCursor;
-      end;
-    end;
+    { Порожній знімок: лишається збережений шлях. «..» не підміняти чужим шляхом. }
+    if (FKeepSelFocus = '') and (FActiveTabIndex >= 0) and
+       (FActiveTabIndex < FTabs.Count) and
+       (FTabs[FActiveTabIndex].CursorPath <> '') then
+      FKeepSelFocus := FTabs[FActiveTabIndex].CursorPath;
   end
   else if Assigned(FKeepSelPaths) then
   begin
@@ -8217,7 +8236,7 @@ begin
 end;
 
 procedure TFilePanel.ApplyCursorAfterLoad(AList: uFileModel.TFileEntryList;
-  const ASelectPath: string; AKeepSel: Boolean);
+  const ASelectPath: string; AKeepSel: Boolean; const AKeepPath: string);
 var
   I, Found, ScreenIndex, Total, Idx: Integer;
 begin
@@ -8253,6 +8272,38 @@ begin
       if HasParentDirectory then
         Inc(ScreenIndex);
       FSelectionManager.ResetState(ScreenIndex);
+      if (FActiveTabIndex >= 0) and (FActiveTabIndex < FTabs.Count) then
+        SaveTabCursor(FActiveTabIndex);
+      Exit;
+    end;
+  end;
+
+  { Оновлення тієї самої папки: курсор за шляхом. Індекс лише коли шляху немає. }
+  if AKeepSel and (AKeepPath <> '') then
+  begin
+    if AKeepPath = #1 then
+    begin
+      FSelectionManager.CurrentIndex := 0;
+      if (FActiveTabIndex >= 0) and (FActiveTabIndex < FTabs.Count) then
+        SaveTabCursor(FActiveTabIndex);
+      Exit;
+    end;
+    Found := -1;
+    if Assigned(AList) then
+      for I := 0 to AList.Count - 1 do
+        if SameText(AList[I].FullPath, AKeepPath) or
+           SameText(ExcludeTrailingPathDelimiter(AList[I].FullPath),
+                    ExcludeTrailingPathDelimiter(AKeepPath)) then
+        begin
+          Found := I;
+          Break;
+        end;
+    if Found >= 0 then
+    begin
+      ScreenIndex := Found;
+      if HasParentDirectory then
+        Inc(ScreenIndex);
+      FSelectionManager.CurrentIndex := ScreenIndex;
       if (FActiveTabIndex >= 0) and (FActiveTabIndex < FTabs.Count) then
         SaveTabCursor(FActiveTabIndex);
       Exit;
@@ -10401,8 +10452,41 @@ begin
         var ThumbRect := TRectF.Create(R.Left + 6, R.Top + 6, R.Right - 6, R.Top + TS - 6);
         var HasDrawn := False;
         var Thumb: FMX.Graphics.TBitmap;
+        var WavePeaks: TArray<Single>;
 
-        if Assigned(GlobalThumbCache) and
+        if IsCursor and Assigned(GlobalThumbCache) and
+           GlobalThumbCache.TryGetPeaks(EntryViewPath(Entry), WavePeaks) then
+        begin
+          var Side := Min(ThumbRect.Width, ThumbRect.Height);
+          var OriginX := ThumbRect.Left + (ThumbRect.Width - Side) / 2;
+          var OriginY := ThumbRect.Top + (ThumbRect.Height - Side) / 2;
+          var PeakN := Length(WavePeaks);
+          var Slot := Side / PeakN;
+          var Gap := Slot * 0.28;
+          var BarW := Slot - Gap;
+          var MaxH := Side * 0.72;
+          var MinH := Side * (2 / 256);
+          var PeakI: Integer;
+          if BarW < 0.6 then
+            BarW := 0.6;
+          if MinH < 0.75 then
+            MinH := 0.75;
+          Canvas.Fill.Kind := TBrushKind.Solid;
+          Canvas.Fill.Color := ItemTextColor;
+          for PeakI := 0 to PeakN - 1 do
+          begin
+            var BarH := WavePeaks[PeakI] * MaxH;
+            if BarH < MinH then
+              BarH := MinH;
+            var BarX := OriginX + PeakI * Slot + Gap * 0.5;
+            var BarY := OriginY + (Side - BarH) * 0.5;
+            Canvas.FillRect(TRectF.Create(BarX, BarY, BarX + BarW, BarY + BarH),
+              0, 0, [], RowOp);
+          end;
+          HasDrawn := True;
+        end;
+
+        if (not HasDrawn) and Assigned(GlobalThumbCache) and
            GlobalThumbCache.TryGet(EntryViewPath(Entry), Thumb) and Assigned(Thumb) then
         begin
           var TargetW := ThumbRect.Width;
@@ -10556,7 +10640,12 @@ var
   Entries: uFileModel.TFileEntryList;
   TotalCount: Integer;
   OnParent: Boolean;
+  JustActivated: Boolean;
 begin
+  JustActivated := WindowJustActivated;
+  FSawClickSinceActivate := True;
+  if not GFileDrag.Active then
+    FDragFromInactive := False;
   var SB := CurrentScrollBox;
   if SB = nil then Exit;
 
@@ -10626,6 +10715,8 @@ begin
           FDragStart := TPointF.Create(X, Y);
           FDragReady := True;
           FDragPaths := CollectDragPaths;
+          if JustActivated then
+            ArmInactiveDrag;
         end
         else
           ArmLeftBand(ClickedIdx, Shift, X, Y);
@@ -10642,6 +10733,8 @@ begin
         FPendingClick := True;
         FPendingClickIdx := ClickedIdx;
         FPendingClickShift := Shift;
+        if JustActivated then
+          ArmInactiveDrag;
       end
       else
       begin
@@ -13056,6 +13149,8 @@ var
   I: Integer;
 begin
   FColors := AColors;
+  if Assigned(GlobalThumbCache) then
+    GlobalThumbCache.RecolorWaves(AColors.SelectionColor);
   InvalidateColLayout;
 
   ApplyCardChrome;
@@ -14870,6 +14965,7 @@ begin
   if not GFileDrag.Active or GFileDrag.OleExport then
     Exit;
   GFileDrag.OleExport := True;
+  FDragFromInactive := False;
   if Assigned(FDragPollTimer) then
     FDragPollTimer.Enabled := False;
   ReleaseCapture;
@@ -15113,9 +15209,146 @@ begin
   ApplyInAppDragCursor(Allowed);
 end;
 
-procedure TFilePanel.DragPollTimerTick(Sender: TObject);
+procedure TFilePanel.FormActivateMsg(const Sender: TObject; const M: TMessage);
+var
+  Form: TCommonCustomForm;
 begin
-  if FDestroying or not GFileDrag.Active or GFileDrag.OleExport then
+  if FDestroying or (M = nil) or not (Root is TCommonCustomForm) then
+    Exit;
+  if M is TFormActivateMessage then
+    Form := TFormActivateMessage(M).Value
+  else if M is TFormDeactivateMessage then
+    Form := TFormDeactivateMessage(M).Value
+  else
+    Exit;
+  if Form <> TCommonCustomForm(Root) then
+    Exit;
+  if M is TFormDeactivateMessage then
+    FWasInactive := True
+  else
+  begin
+    FActivateFromInactive := FWasInactive;
+    FWasInactive := False;
+    FSawClickSinceActivate := False;
+    {$IFDEF MSWINDOWS}
+    FFormActivateTick := GetTickCount64;
+    {$ENDIF}
+  end;
+end;
+
+function TFilePanel.WindowJustActivated: Boolean;
+begin
+  {$IFDEF MSWINDOWS}
+  Result := FActivateFromInactive and (not FSawClickSinceActivate) and
+    (FFormActivateTick <> 0) and
+    (GetTickCount64 - FFormActivateTick <= 500);
+  {$ELSE}
+  Result := False;
+  {$ENDIF}
+end;
+
+procedure TFilePanel.ArmInactiveDrag;
+begin
+  {$IFDEF MSWINDOWS}
+  { Активне вікно сюди не заходить: жест лишається на MouseMove. }
+  if not FDragReady or GFileDrag.Active or FBandActive or FMarkActive then
+    Exit;
+  { Старт лишаємо таймеру: синтетичний MouseUp від активації ще попереду. }
+  if (GetAsyncKeyState(VK_LBUTTON) and $8000) = 0 then
+    Exit;
+  FDragFromInactive := True;
+  if Assigned(FDragPollTimer) then
+    FDragPollTimer.Enabled := True;
+  {$ENDIF}
+end;
+
+procedure TFilePanel.PollInactiveDrag;
+{$IFDEF MSWINDOWS}
+var
+  PB: TPaintBox;
+  Pt: TPoint;
+  Local: TPointF;
+{$ENDIF}
+begin
+  {$IFDEF MSWINDOWS}
+  if FDestroying or not FDragFromInactive or GFileDrag.Active then
+  begin
+    if not GFileDrag.Active then
+    begin
+      FDragFromInactive := False;
+      if Assigned(FDragPollTimer) then
+        FDragPollTimer.Enabled := False;
+    end;
+    Exit;
+  end;
+  if (GetAsyncKeyState(VK_LBUTTON) and $8000) = 0 then
+  begin
+    FDragFromInactive := False;
+    FDragReady := False;
+    if Assigned(FDragPollTimer) then
+      FDragPollTimer.Enabled := False;
+    Exit;
+  end;
+  if FBandActive or FMarkActive then
+    Exit;
+  PB := CurrentPaintBox;
+  if PB = nil then
+    Exit;
+  GetCursorPos(Pt);
+  Local := PB.ScreenToLocal(TPointF.Create(Pt.X, Pt.Y));
+  if Sqr(Local.X - FDragStart.X) + Sqr(Local.Y - FDragStart.Y) <= 16 then
+    Exit;
+  FDragReady := False;
+  CancelLongClick;
+  if FExplorerMouse then
+    FPendingClick := False;
+  StartInternalDrag;
+  if GFileDrag.Active then
+  begin
+    FPendingClick := False;
+    FPendingRightSelect := False;
+  end
+  else
+  begin
+    FDragFromInactive := False;
+    if Assigned(FDragPollTimer) then
+      FDragPollTimer.Enabled := False;
+  end;
+  {$ENDIF}
+end;
+
+procedure TFilePanel.DragPollTimerTick(Sender: TObject);
+{$IFDEF MSWINDOWS}
+var
+  UpShift: TShiftState;
+{$ENDIF}
+begin
+  if FDestroying then
+  begin
+    if Assigned(FDragPollTimer) then
+      FDragPollTimer.Enabled := False;
+    Exit;
+  end;
+  {$IFDEF MSWINDOWS}
+  if FDragFromInactive and not GFileDrag.Active then
+  begin
+    PollInactiveDrag;
+    Exit;
+  end;
+  { Відпускання після активації може не дійти як MouseUp. }
+  if FDragFromInactive and GFileDrag.Active and not GFileDrag.OleExport and
+     ((GetAsyncKeyState(VK_LBUTTON) and $8000) = 0) then
+  begin
+    UpShift := [];
+    if (GetAsyncKeyState(VK_SHIFT) and $8000) <> 0 then
+      Include(UpShift, ssShift);
+    if (GetAsyncKeyState(VK_CONTROL) and $8000) <> 0 then
+      Include(UpShift, ssCtrl);
+    FileDragEnd(TMouseButton.mbLeft, UpShift);
+    Exit;
+  end;
+  {$ENDIF}
+  if not GFileDrag.Active or GFileDrag.OleExport then
   begin
     if Assigned(FDragPollTimer) then
       FDragPollTimer.Enabled := False;
@@ -15136,6 +15369,7 @@ var
   Paths: TArray<string>;
   Pt: TPoint;
 begin
+  FDragFromInactive := False;
   if not GFileDrag.Active or GFileDrag.OleExport then
     Exit;
   if Assigned(FDragPollTimer) then
@@ -16439,6 +16673,68 @@ begin
   end;
 end;
 
+function KeptCursorAfterReload(AOld, ANew: uFileModel.TFileEntryList;
+  const AFocus: string): string;
+
+  function SameEntryPath(const A, B: string): Boolean;
+  begin
+    Result := SameText(ExcludeTrailingPathDelimiter(A),
+                       ExcludeTrailingPathDelimiter(B));
+  end;
+
+var
+  Seen: TDictionary<string, Boolean>;
+  I, Start: Integer;
+  Key: string;
+begin
+  if (AFocus = '') or (AFocus = #1) then
+    Exit(AFocus);
+
+  if Assigned(ANew) then
+    for I := 0 to ANew.Count - 1 do
+      if SameEntryPath(ANew[I].FullPath, AFocus) then
+        Exit(AFocus);
+
+  { Файла вже немає: наступний у старому порядку, що лишився в новому списку. }
+  Result := '';
+  if not Assigned(AOld) then
+    Exit;
+  Start := -1;
+  for I := 0 to AOld.Count - 1 do
+    if SameEntryPath(AOld[I].FullPath, AFocus) then
+    begin
+      Start := I;
+      Break;
+    end;
+  if Start < 0 then
+    Exit;
+
+  Seen := TDictionary<string, Boolean>.Create;
+  try
+    if Assigned(ANew) then
+      for I := 0 to ANew.Count - 1 do
+      begin
+        Key := AnsiLowerCase(ExcludeTrailingPathDelimiter(ANew[I].FullPath));
+        if Key <> '' then
+          Seen.AddOrSetValue(Key, True);
+      end;
+    for I := Start to AOld.Count - 1 do
+    begin
+      Key := AnsiLowerCase(ExcludeTrailingPathDelimiter(AOld[I].FullPath));
+      if (Key <> '') and Seen.ContainsKey(Key) then
+        Exit(AOld[I].FullPath);
+    end;
+    for I := Start - 1 downto 0 do
+    begin
+      Key := AnsiLowerCase(ExcludeTrailingPathDelimiter(AOld[I].FullPath));
+      if (Key <> '') and Seen.ContainsKey(Key) then
+        Exit(AOld[I].FullPath);
+    end;
+  finally
+    Seen.Free;
+  end;
+end;
+
 procedure TFilePanel.ApplyLoadedList(const APath: string; List: uFileModel.TFileEntryList;
   const ASelectPath: string; AKeepSel: Boolean;
   ASelPaths: TStringList; const AFocus: string; APartial: Boolean);
@@ -16569,6 +16865,12 @@ begin
     Exit;
   end;
 
+  Focus := AFocus;
+  if (Focus = '') and (ASelectPath <> '') then
+    Focus := ASelectPath;
+  if AKeepSel and (Focus <> '') and Assigned(Tab.Entries) and (Tab.Entries <> List) then
+    Focus := KeptCursorAfterReload(Tab.Entries, List, Focus);
+
   if Assigned(Tab.Entries) and (Tab.Entries <> List) then
     Tab.Entries.Free;
   Tab.Entries := List;
@@ -16584,9 +16886,6 @@ begin
 
   { Вкладка, не фокус панелі: список малюється і коли панель не активна. }
   Active := TargetIdx = FActiveTabIndex;
-  Focus := AFocus;
-  if (Focus = '') and (ASelectPath <> '') then
-    Focus := ASelectPath;
 
   if AKeepSel then
     RestoreTabSelection(TargetIdx, List, ASelPaths, Focus, Active)
@@ -16596,7 +16895,7 @@ begin
   if Active then
   begin
     PlayFolderAnim;
-    ApplyCursorAfterLoad(List, ASelectPath, AKeepSel);
+    ApplyCursorAfterLoad(List, ASelectPath, AKeepSel, Focus);
     if FNameFilter <> '' then
       CommitNameFilter(False)
     else

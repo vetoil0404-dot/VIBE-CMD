@@ -47,6 +47,9 @@ type
     FPendingPath: string;
     FStampAge: TDateTime;
     FStampSize: Int64;
+    { Тимчасовий трек з архіву. Живе, поки відкритий цей файл. }
+    FAudioTemp: string;
+    FAudioTrash: TArray<string>;
     FShowClose: Boolean;
     FOnClose: TNotifyEvent;
     FHeader: TRectangle;
@@ -259,6 +262,8 @@ type
     FSaveFmt: TFluentComboBox;
     FSaveQualLbl: TText;
     FSaveQual: TFluentEdit;
+    FSaveQualBar: TPaintBox;
+    FSaveQualDrag: Boolean;
     FSaveNameLbl: TText;
     FSaveName: TFluentEdit;
     FSaveFolder: TText;
@@ -334,6 +339,9 @@ type
     FVolOpen: Boolean;
     FVolDrag: Boolean;
     FUiVol: Single;
+    FVolPctHost: TRectangle;
+    FVolPctText: TText;
+    FVolPctTimer: TTimer;
     FTrimTip: Integer;
     FTrimTipBox: TPaintBox;
     FTrimTipHost: TRectangle;
@@ -362,6 +370,16 @@ type
     FVidStillMs: Cardinal;
     FVidStillPos: Double;
     FWaveBox: TPaintBox;
+    FAudioHead: TLayout;
+    FAudioBg: TPaintBox;
+    FAudioRow: TLayout;
+    FAudioCoverHost: TRectangle;
+    FAudioCover: TImage;
+    FAudioCol: TLayout;
+    FAudioTitle: TText;
+    FAudioArtist: TText;
+    FAudioLine: TText;
+    FAudioBlur: TBitmap;
     FIsAudio: Boolean;
     FIsVideo: Boolean;
     FMediaDur: Double;
@@ -375,6 +393,7 @@ type
     FTrimCarry: Boolean;
     FTrimMovedHead: Boolean;
     FExporting: Boolean;
+    FSaveRing: TTimer;
     FMediaPaused: Boolean;
     FMediaAtEnd: Boolean;
     FMediaClockMs: Cardinal;
@@ -533,6 +552,10 @@ type
     function HtmlNavAllowed(const AURL: string): Boolean;
     function MapHtmlFolder(const AFolder: string): Boolean;
     procedure CleanupSvgTemp;
+    procedure DropAudioTemp;
+    procedure ReleaseStaleAudioTemp(const APath: string);
+    function PrepareArchiveAudio(const APath: string; out ALocal: string): Boolean;
+    function AudioSourcePath: string;
     procedure EnsureWebBrowser;
     procedure HideSvgWeb;
     function WaitWebEngine(ATimeoutMs: Cardinal): TWindowsActiveEngine;
@@ -700,7 +723,19 @@ type
     procedure OpenSaveCard;
     procedure CloseSaveCard;
     procedure SaveFormatChange(Sender: TObject);
+    procedure SaveFmtWheel(Sender: TObject; Shift: TShiftState;
+      WheelDelta: Integer; var Handled: Boolean);
+    procedure SaveCardWheel(Sender: TObject; Shift: TShiftState;
+      WheelDelta: Integer; var Handled: Boolean);
     procedure SaveNameChange(Sender: TObject);
+    function SaveQualRange(out AMin, AMax: Integer): Boolean;
+    procedure PaintSaveQual(Sender: TObject; Canvas: TCanvas);
+    procedure SaveQualFromX(X: Single);
+    procedure SaveQualDown(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Single);
+    procedure SaveQualMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+    procedure SaveQualUp(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Single);
     procedure SaveBrowseClick(Sender: TObject);
     procedure SaveCancelClick(Sender: TObject);
     procedure CommitSave;
@@ -708,6 +743,10 @@ type
     function SaveTargetPath: string;
     procedure ShowMediaChrome(AAudio: Boolean);
     procedure HideMediaChrome;
+    procedure PaintAudioHead(Sender: TObject; Canvas: TCanvas);
+    procedure ResetAudioCover;
+    procedure SetAudioTexts(const ATitle, AArtist, ALine: string);
+    procedure ShowAudioCover(const APixels: TBytes; AW, AH: Integer);
     procedure ParkAtFirstMarker;
     procedure MediaPlayClick(Sender: TObject);
     procedure MediaSaveClick(Sender: TObject);
@@ -722,6 +761,11 @@ type
     function MediaQualMode: Integer;
     function MediaRangeText: string;
     procedure CommitMediaSave;
+    procedure SaveRingTick(Sender: TObject);
+    procedure ArmSaveRing;
+    function EnqueueMediaEncode(const ASrc, APath: string; AKind: Integer;
+      ACopyOnly, AFull: Boolean; A0, B0: Double; ACrf, ABitrate: Integer;
+      const AVf: string): Boolean;
     procedure SaveQuickFrame;
     procedure RefreshVideoLabel;
     procedure ShowVideoStill;
@@ -747,6 +791,11 @@ type
     procedure StoreMediaVolume;
     procedure CloseMediaVolume;
     procedure PlaceVolPop;
+    procedure ShowVolPercent;
+    procedure PlaceVolPercent;
+    procedure HideVolPercent(AUpdateHole: Boolean = True);
+    procedure VolPctTick(Sender: TObject);
+    procedure ApplyVolScreenHole;
     procedure VolShadeDown(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Single);
     procedure VolTrackDown(Sender: TObject; Button: TMouseButton;
@@ -857,7 +906,27 @@ type
     property OnDiskChanged: TNotifyEvent read FOnDiskChanged write FOnDiskChanged;
     function HandleImageKey(var Key: Word; Shift: TShiftState): Boolean;
     function HandleFontKey(var Key: Word; Shift: TShiftState): Boolean;
+    { СКМ на увеличенной картинке двигает её. Иначе кнопка свободна для Ctrl+Q. }
+    function TakesMiddleButton(AObj: TFmxObject): Boolean;
   end;
+
+type
+  TEncodeView = record
+    Id: Integer;
+    Name: string;
+    Percent: Integer;
+    Queued: Boolean;
+    Failed: Boolean;
+    Spin: Boolean;
+    Error: string;
+  end;
+
+function EncodeHubCount: Integer;
+function EncodeHubView(AIndex: Integer): TEncodeView;
+procedure EncodeHubCancel(AId: Integer);
+function EncodeHubTakeToast: string;
+procedure EncodeHubAdd(APreview: TFilePreview; const AName, AExe, AParams,
+  ADest, AFailKey, ACopySrc: string; ADurSec: Double; AMinSize: Int64);
 
 { Ширина QV, при которой на полосе помещаются время, старт, ползунок, кадр и сохранить. }
 function MediaChromeMinWidth: Single;
@@ -865,11 +934,15 @@ function MediaChromeMinWidth: Single;
 implementation
 
 uses
-  System.Zip, uThumbCache, uIconCache, System.Variants, uVecPreview, uDxfPreview,
+  System.Zip, System.SyncObjs, uThumbCache, uIconCache, System.Variants,
+  uVecPreview, uDxfPreview,
   uHdrPreview,
   FMX.Platform,
   FMX.Skia.Canvas, uQuickViewForm, uDeps
   {$IFDEF MSWINDOWS}, Winapi.ShLwApi, SHDocVw, Winapi.EdgeUtils{$ENDIF};
+
+procedure EncodeHubWatch(APreview: TFilePreview); forward;
+procedure EncodeHubUnwatch(APreview: TFilePreview); forward;
 
 const
   MediaPlayW = 76;
@@ -1159,16 +1232,19 @@ begin
   FSyncTimer.Enabled := False;
   FSyncTimer.OnTimer := SyncTick;
   ApplyTheme(FColors);
+  EncodeHubWatch(Self);
 end;
 
 destructor TFilePreview.Destroy;
 begin
   FDestroying := True;
+  EncodeHubUnwatch(Self);
   FVideoClickPending := False;
   if FVideoFullOwner = Self then
     FVideoFullOwner := nil;
   Inc(FLoadGen);
   Inc(FMeshGen);
+  FreeAndNil(FAudioBlur);
   FreeAndNil(FIcoFrames);
   if FTextJob <> nil then
   begin
@@ -1603,6 +1679,72 @@ begin
   FWaveBox.OnMouseUp := SeekMouseUp;
   FWaveBox.OnMouseLeave := SeekMouseLeave;
 
+  FAudioHead := TLayout.Create(Self);
+  FAudioHead.Parent := FBody;
+  FAudioHead.Align := TAlignLayout.Top;
+  FAudioHead.Height := 108;
+  FAudioHead.Visible := False;
+  FAudioHead.HitTest := False;
+  FAudioBg := TPaintBox.Create(Self);
+  FAudioBg.Parent := FAudioHead;
+  FAudioBg.Align := TAlignLayout.Client;
+  FAudioBg.HitTest := False;
+  FAudioBg.OnPaint := PaintAudioHead;
+  FAudioRow := TLayout.Create(Self);
+  FAudioRow.Parent := FAudioBg;
+  FAudioRow.Align := TAlignLayout.Client;
+  FAudioRow.HitTest := False;
+  FAudioRow.Margins.Rect := TRectF.Create(14, 14, 14, 14);
+  FAudioCoverHost := TRectangle.Create(Self);
+  FAudioCoverHost.Parent := FAudioRow;
+  FAudioCoverHost.Align := TAlignLayout.Left;
+  FAudioCoverHost.Width := 80;
+  FAudioCoverHost.HitTest := False;
+  FAudioCoverHost.Visible := False;
+  FAudioCoverHost.Fill.Kind := TBrushKind.None;
+  FAudioCoverHost.Stroke.Kind := TBrushKind.None;
+  FAudioCover := TImage.Create(Self);
+  FAudioCover.Parent := FAudioCoverHost;
+  FAudioCover.Align := TAlignLayout.Client;
+  FAudioCover.HitTest := False;
+  FAudioCover.WrapMode := TImageWrapMode.Fit;
+  FAudioCol := TLayout.Create(Self);
+  FAudioCol.Parent := FAudioRow;
+  FAudioCol.Align := TAlignLayout.Client;
+  FAudioCol.HitTest := False;
+  FAudioCol.Margins.Left := 0;
+  FAudioTitle := TText.Create(Self);
+  FAudioTitle.Parent := FAudioCol;
+  FAudioTitle.Align := TAlignLayout.Top;
+  FAudioTitle.Height := 28;
+  FAudioTitle.HitTest := False;
+  ApplyFluentText(FAudioTitle, 16, True);
+  FAudioTitle.TextSettings.HorzAlign := TTextAlign.Leading;
+  FAudioTitle.TextSettings.VertAlign := TTextAlign.Center;
+  FAudioTitle.TextSettings.Trimming := TTextTrimming.Character;
+  FAudioTitle.TextSettings.FontColor := FColors.TextColor;
+  FAudioArtist := TText.Create(Self);
+  FAudioArtist.Parent := FAudioCol;
+  FAudioArtist.Align := TAlignLayout.Top;
+  FAudioArtist.Height := 22;
+  FAudioArtist.HitTest := False;
+  FAudioArtist.Visible := False;
+  ApplyFluentText(FAudioArtist, 13, False);
+  FAudioArtist.TextSettings.HorzAlign := TTextAlign.Leading;
+  FAudioArtist.TextSettings.VertAlign := TTextAlign.Center;
+  FAudioArtist.TextSettings.Trimming := TTextTrimming.Character;
+  FAudioArtist.TextSettings.FontColor := FColors.SubTextColor;
+  FAudioLine := TText.Create(Self);
+  FAudioLine.Parent := FAudioCol;
+  FAudioLine.Align := TAlignLayout.Top;
+  FAudioLine.Height := 22;
+  FAudioLine.HitTest := False;
+  ApplyFluentText(FAudioLine, 12, False);
+  FAudioLine.TextSettings.HorzAlign := TTextAlign.Leading;
+  FAudioLine.TextSettings.VertAlign := TTextAlign.Center;
+  FAudioLine.TextSettings.Trimming := TTextTrimming.Character;
+  FAudioLine.TextSettings.FontColor := FColors.SubTextColor;
+
   FVidBack := TRectangle.Create(Self);
   FVidBack.Parent := FBody;
   FVidBack.Align := TAlignLayout.None;
@@ -1748,6 +1890,28 @@ begin
   FVolTrack.OnMouseMove := VolTrackMove;
   FVolTrack.OnMouseUp := VolTrackUp;
   FVolTrack.OnMouseWheel := VolumeWheel;
+  FVolPctHost := TRectangle.Create(Self);
+  FVolPctHost.Parent := Self;
+  FVolPctHost.Align := TAlignLayout.None;
+  FVolPctHost.Width := 48;
+  FVolPctHost.Height := 22;
+  FVolPctHost.XRadius := 6;
+  FVolPctHost.YRadius := 6;
+  FVolPctHost.Visible := False;
+  FVolPctHost.HitTest := False;
+  FVolPctHost.Stroke.Kind := TBrushKind.Solid;
+  FVolPctHost.Stroke.Thickness := 1;
+  FVolPctText := TText.Create(Self);
+  FVolPctText.Parent := FVolPctHost;
+  FVolPctText.Align := TAlignLayout.Client;
+  FVolPctText.HitTest := False;
+  ApplyFluentText(FVolPctText, 12, False);
+  FVolPctText.TextSettings.HorzAlign := TTextAlign.Center;
+  FVolPctText.TextSettings.VertAlign := TTextAlign.Center;
+  FVolPctTimer := TTimer.Create(Self);
+  FVolPctTimer.Enabled := False;
+  FVolPctTimer.Interval := 800;
+  FVolPctTimer.OnTimer := VolPctTick;
   LayoutVidTools;
 end;
 
@@ -1792,6 +1956,8 @@ begin
   {$ENDIF}
   if FVolOpen then
     PlaceVolPop;
+  if Assigned(FVolPctHost) and FVolPctHost.Visible then
+    PlaceVolPercent;
   PlaceTrimTip;
   if FVidEdit then
     LayoutVidTools;
@@ -2026,6 +2192,31 @@ begin
   ApplyImgView;
 end;
 
+function TFilePreview.TakesMiddleButton(AObj: TFmxObject): Boolean;
+var
+  Scale, Dw, Dh, L, T: Single;
+  Walk: TFmxObject;
+begin
+  Result := False;
+  if not Visible or (AObj = nil) or not Assigned(FImgHost) then
+    Exit;
+  Walk := AObj;
+  while (Walk <> nil) and (Walk <> Self) do
+  begin
+    if Walk = FImgHost then
+    begin
+      if FMeshOn and not FMeshPicture then
+        Exit(False);
+      if FCropping or not ImgViewActive then
+        Exit(False);
+      if not ViewMetrics(Scale, Dw, Dh, L, T) then
+        Exit(False);
+      Exit((Dw > FImgHost.Width + 0.5) or (Dh > FImgHost.Height + 0.5));
+    end;
+    Walk := Walk.Parent;
+  end;
+end;
+
 procedure TFilePreview.ImgMouseDown(Sender: TObject; Button: TMouseButton;
   Shift: TShiftState; X, Y: Single);
 var
@@ -2201,7 +2392,10 @@ begin
   FVideoClickPending := False;
   {$IFDEF MSWINDOWS}
   if AOn then
+  begin
+    HideVolPercent(False);
     CloseMediaVolume;
+  end;
   if Assigned(FMpv) then
     FMpv.SetFullscreen(AOn);
   if AOn and ((FMpv = nil) or not FMpv.Fullscreen) then
@@ -2507,8 +2701,8 @@ begin
         if FMpv.Duration > 0.05 then
           FMediaDur := FMpv.Duration;
 {$ENDIF}
-      if (FMediaDur <= 0.05) and (FPath <> '') then
-        FMediaDur := ProbeMediaDuration(FPath);
+      if (FMediaDur <= 0.05) and (AudioSourcePath <> '') then
+        FMediaDur := ProbeMediaDuration(AudioSourcePath);
       if (FMediaDur > 0.05) and (FTrimB <= 0.05) then
         FTrimB := FMediaDur;
     end;
@@ -2574,6 +2768,7 @@ begin
   FStampAge := 0;
   FStampSize := 0;
   HideViewers;
+  DropAudioTemp;
   if Assigned(FTitle) then
     FTitle.Text := L('qv.title');
   if Assigned(FKindText) then
@@ -7316,6 +7511,181 @@ begin
   FSvgTemp := '';
 end;
 
+procedure TFilePreview.DropAudioTemp;
+var
+  Pending: TList<string>;
+  P: string;
+  I: Integer;
+begin
+  Pending := TList<string>.Create;
+  try
+    for I := 0 to High(FAudioTrash) do
+      if FAudioTrash[I] <> '' then
+        Pending.Add(FAudioTrash[I]);
+    if FAudioTemp <> '' then
+      Pending.Add(FAudioTemp);
+    FAudioTemp := '';
+    SetLength(FAudioTrash, 0);
+    for I := 0 to Pending.Count - 1 do
+    begin
+      P := Pending[I];
+      if (P = '') or not TFile.Exists(P) then
+        Continue;
+      try
+        TFile.Delete(P);
+      except
+        if Length(FAudioTrash) < 12 then
+          FAudioTrash := FAudioTrash + [P];
+      end;
+    end;
+  finally
+    Pending.Free;
+  end;
+end;
+
+function TFilePreview.AudioSourcePath: string;
+begin
+  if (FAudioTemp <> '') and TFile.Exists(FAudioTemp) then
+    Result := FAudioTemp
+  else
+    Result := FPath;
+end;
+
+procedure TFilePreview.ReleaseStaleAudioTemp(const APath: string);
+var
+  Root: string;
+begin
+  if APath = '' then
+    Exit;
+  if SameText(APath, FPath) or SameText(APath, FAudioTemp) then
+    Exit;
+  Root := IncludeTrailingPathDelimiter(System.IOUtils.TPath.Combine(
+    System.IOUtils.TPath.GetTempPath, 'TCClone'));
+  if not StartsText(Root, APath) then
+    Exit;
+  try
+    if TFile.Exists(APath) then
+      TFile.Delete(APath);
+  except
+  end;
+end;
+
+function PathHasArchiveInnerAudio(const APath: string): Boolean;
+var
+  Rest, Part, Ext, LeafExt: string;
+  P: Integer;
+  Seen: Boolean;
+begin
+  Rest := ExcludeTrailingPathDelimiter(StringReplace(APath, '/', '\', [rfReplaceAll]));
+  Seen := False;
+  LeafExt := '';
+  while Rest <> '' do
+  begin
+    P := Pos('\', Rest);
+    if P > 0 then
+    begin
+      Part := Copy(Rest, 1, P - 1);
+      Delete(Rest, 1, P);
+    end
+    else
+    begin
+      Part := Rest;
+      Rest := '';
+    end;
+    Ext := LowerCase(ExtractFileExt(Part));
+    if Rest = '' then
+      LeafExt := Ext;
+    if (not Seen) and IsArchiveExt(Ext) and (Rest <> '') then
+      Seen := True;
+  end;
+  Result := Seen and IsAudioMetaExt(LeafExt);
+end;
+
+function ArchiveAudioStamp(const APath: string; out AAge: TDateTime;
+  out ASize: Int64): Boolean;
+var
+  Arc, Inner, Ext: string;
+  When: TDateTime;
+  Enc: Boolean;
+begin
+  Result := False;
+  AAge := 0;
+  ASize := 0;
+  if (APath = '') or IsRemotePath(APath) then
+    Exit;
+  if not SplitArchivePath(APath, Arc, Inner) or (Inner = '') then
+    Exit;
+  Ext := LowerCase(ExtractFileExt(StringReplace(Inner, '/', '\', [rfReplaceAll])));
+  if not IsAudioMetaExt(Ext) then
+    Exit;
+  if IsRemotePath(APath) or IsRemotePath(Arc) then
+    Exit;
+  try
+    if not TFile.Exists(Arc) then
+      Exit;
+    AAge := TFile.GetLastWriteTime(Arc);
+  except
+    Exit;
+  end;
+  if not ArchiveEntryInfo(APath, ASize, When, Enc) then
+    ASize := 0;
+  Result := True;
+end;
+
+function TFilePreview.PrepareArchiveAudio(const APath: string;
+  out ALocal: string): Boolean;
+var
+  Arc, Inner, Ext, Leaf: string;
+  Sz: Int64;
+  When: TDateTime;
+  Enc: Boolean;
+begin
+  ALocal := '';
+  Result := False;
+  if IsRemotePath(APath) then
+  begin
+    { Мережевий архів не діставати. Звичайний файл на шарі лишається як був. }
+    Result := PathHasArchiveInnerAudio(APath);
+    Exit;
+  end;
+  if not SplitArchivePath(APath, Arc, Inner) or (Inner = '') then
+    Exit;
+  Ext := LowerCase(ExtractFileExt(StringReplace(Inner, '/', '\', [rfReplaceAll])));
+  if not IsAudioMetaExt(Ext) then
+    Exit;
+  { Це аудіо з архіву: загальне MaterializeFile не кликати. }
+  Result := True;
+  if IsRemotePath(Arc) then
+    Exit;
+  Sz := 0;
+  Enc := True;
+  if (not ArchiveEntryInfo(APath, Sz, When, Enc)) or Enc or (Sz <= 0) or
+     (Sz > AudioArchiveMaxBytes) then
+    Exit;
+  Leaf := ExtractFileName(StringReplace(Inner, '/', '\', [rfReplaceAll]));
+  if Leaf = '' then
+    Exit;
+  ALocal := UniqueTempPath(Leaf);
+  try
+    if not (ExtractArchiveItemToFile(APath, ALocal) and TFile.Exists(ALocal)) then
+    begin
+      if TFile.Exists(ALocal) then
+        TFile.Delete(ALocal);
+      ALocal := '';
+    end;
+  except
+    try
+      if (ALocal <> '') and TFile.Exists(ALocal) then
+        TFile.Delete(ALocal);
+    except
+    end;
+    ALocal := '';
+  end;
+  if ALocal = '' then
+    Exit;
+  FAudioTemp := ALocal;
+end;
+
 procedure TFilePreview.HideSvgWeb;
 begin
   if Assigned(FWeb) then
@@ -8919,9 +9289,272 @@ begin
     Canvas.RestoreState(State);
   end;
 end;
+function AudioFactLine(const AFormat: string; ABitrate: Integer;
+  ASeconds: Double): string;
+var
+  Parts: TArray<string>;
+
+  procedure Add(const S: string);
+  begin
+    if S = '' then
+      Exit;
+    SetLength(Parts, Length(Parts) + 1);
+    Parts[High(Parts)] := S;
+  end;
+
+begin
+  if AFormat <> '' then
+    Add(AFormat);
+  if ABitrate > 0 then
+    Add(IntToStr(ABitrate) + ' kbps');
+  if ASeconds > 0.05 then
+    Add(FormatMediaClock(ASeconds));
+  Result := string.Join('  ·  ', Parts);
+end;
+
+procedure RoundBitmapAlpha(Bmp: TBitmap; ARadius: Single);
+var
+  Data: TBitmapData;
+  X, Y, W, H: Integer;
+  Limit, Cx, Cy, Dx, Dy, Dist: Single;
+  C: TAlphaColorRec;
+begin
+  if (Bmp = nil) or (ARadius < 1) or not Bmp.Map(TMapAccess.ReadWrite, Data) then
+    Exit;
+  try
+    W := Data.Width;
+    H := Data.Height;
+    if (W < 2) or (H < 2) then
+      Exit;
+    Limit := ARadius;
+    if Limit > Min(W, H) * 0.5 then
+      Limit := Min(W, H) * 0.5;
+    for Y := 0 to H - 1 do
+      for X := 0 to W - 1 do
+      begin
+        if (X + 0.5 >= Limit) and (X + 0.5 < W - Limit) then
+          Continue;
+        if (Y + 0.5 >= Limit) and (Y + 0.5 < H - Limit) then
+          Continue;
+        if X + 0.5 < Limit then
+          Cx := Limit
+        else
+          Cx := W - Limit;
+        if Y + 0.5 < Limit then
+          Cy := Limit
+        else
+          Cy := H - Limit;
+        Dx := (X + 0.5) - Cx;
+        Dy := (Y + 0.5) - Cy;
+        Dist := Sqrt(Dx * Dx + Dy * Dy);
+        if Dist <= Limit - 0.75 then
+          Continue;
+        C.Color := Data.GetPixel(X, Y);
+        if Dist >= Limit + 0.25 then
+          C.A := 0
+        else
+          C.A := Byte(Round(C.A * ((Limit + 0.25 - Dist) / 1.0)));
+        Data.SetPixel(X, Y, C.Color);
+      end;
+  finally
+    Bmp.Unmap(Data);
+  end;
+end;
+
+procedure BoxBlurBitmap(Bmp: TBitmap; ARadius: Integer);
+var
+  W, H, X, Y, I, N, Xi, Yi: Integer;
+  Data: TBitmapData;
+  Src, Tmp: TArray<TAlphaColor>;
+  AccR, AccG, AccB, AccA: Integer;
+  C: TAlphaColorRec;
+
+  function Pack: TAlphaColor;
+  begin
+    Result := TAlphaColor(((AccA div N) shl 24) or ((AccR div N) shl 16) or
+      ((AccG div N) shl 8) or (AccB div N));
+  end;
+
+begin
+  if (Bmp = nil) or (ARadius < 1) or (Bmp.Width < 2) or (Bmp.Height < 2) then
+    Exit;
+  if not Bmp.Map(TMapAccess.ReadWrite, Data) then
+    Exit;
+  try
+    W := Data.Width;
+    H := Data.Height;
+    SetLength(Src, W * H);
+    SetLength(Tmp, W * H);
+    for Y := 0 to H - 1 do
+      for X := 0 to W - 1 do
+        Src[Y * W + X] := Data.GetPixel(X, Y);
+    for Y := 0 to H - 1 do
+      for X := 0 to W - 1 do
+      begin
+        AccR := 0;
+        AccG := 0;
+        AccB := 0;
+        AccA := 0;
+        N := 0;
+        for I := -ARadius to ARadius do
+        begin
+          Xi := X + I;
+          if (Xi < 0) or (Xi >= W) then
+            Continue;
+          C.Color := Src[Y * W + Xi];
+          Inc(AccR, C.R);
+          Inc(AccG, C.G);
+          Inc(AccB, C.B);
+          Inc(AccA, C.A);
+          Inc(N);
+        end;
+        if N = 0 then
+          Tmp[Y * W + X] := Src[Y * W + X]
+        else
+          Tmp[Y * W + X] := Pack;
+      end;
+    for X := 0 to W - 1 do
+      for Y := 0 to H - 1 do
+      begin
+        AccR := 0;
+        AccG := 0;
+        AccB := 0;
+        AccA := 0;
+        N := 0;
+        for I := -ARadius to ARadius do
+        begin
+          Yi := Y + I;
+          if (Yi < 0) or (Yi >= H) then
+            Continue;
+          C.Color := Tmp[Yi * W + X];
+          Inc(AccR, C.R);
+          Inc(AccG, C.G);
+          Inc(AccB, C.B);
+          Inc(AccA, C.A);
+          Inc(N);
+        end;
+        if N = 0 then
+          Data.SetPixel(X, Y, Tmp[Y * W + X])
+        else
+          Data.SetPixel(X, Y, Pack);
+      end;
+  finally
+    Bmp.Unmap(Data);
+  end;
+end;
+
+procedure TFilePreview.PaintAudioHead(Sender: TObject; Canvas: TCanvas);
+var
+  R: TRectF;
+  Veil: TAlphaColorRec;
+begin
+  if Sender = nil then
+    Exit;
+  R := TPaintBox(Sender).LocalRect;
+  Canvas.Fill.Kind := TBrushKind.Solid;
+  if Assigned(FAudioBlur) and (FAudioBlur.Width > 1) and (FAudioBlur.Height > 1) then
+  begin
+    Canvas.DrawBitmap(FAudioBlur, FAudioBlur.Bounds, R, 1, False);
+    Veil.Color := FColors.PanelBackground;
+    if FColors.IsDark then
+      Veil.A := $B8
+    else
+      Veil.A := $D0;
+    Canvas.Fill.Color := Veil.Color;
+    Canvas.FillRect(R, 1);
+  end
+  else
+  begin
+    Canvas.Fill.Color := FColors.PanelBackground;
+    Canvas.FillRect(R, 1);
+  end;
+end;
+
+procedure TFilePreview.ResetAudioCover;
+begin
+  FreeAndNil(FAudioBlur);
+  if Assigned(FAudioCover) then
+    FAudioCover.Bitmap.SetSize(0, 0);
+  if Assigned(FAudioCoverHost) then
+    FAudioCoverHost.Visible := False;
+  if Assigned(FAudioCol) then
+    FAudioCol.Margins.Left := 0;
+  if Assigned(FAudioBg) then
+    FAudioBg.Repaint;
+end;
+
+procedure TFilePreview.SetAudioTexts(const ATitle, AArtist, ALine: string);
+begin
+  if Assigned(FAudioTitle) then
+    FAudioTitle.Text := ATitle;
+  if Assigned(FAudioArtist) then
+  begin
+    FAudioArtist.Text := AArtist;
+    FAudioArtist.Visible := AArtist <> '';
+  end;
+  if Assigned(FAudioLine) then
+    FAudioLine.Text := ALine;
+end;
+
+procedure TFilePreview.ShowAudioCover(const APixels: TBytes; AW, AH: Integer);
+var
+  Src, Small: TBitmap;
+  Radius: Single;
+begin
+  if (AW < 2) or (AH < 2) or (Length(APixels) < AW * AH * 4) then
+  begin
+    ResetAudioCover;
+    Exit;
+  end;
+  Src := TBitmap.Create;
+  Small := nil;
+  try
+    try
+      FillBitmapFromBgra(Src, APixels, AW, AH);
+    except
+      ResetAudioCover;
+      Exit;
+    end;
+    if (Src.Width < 2) or (Src.Height < 2) then
+    begin
+      ResetAudioCover;
+      Exit;
+    end;
+    Radius := Min(Src.Width, Src.Height) * 0.1;
+    if Radius < 4 then
+      Radius := 4;
+    RoundBitmapAlpha(Src, Radius);
+    if Assigned(FAudioCover) then
+      FAudioCover.Bitmap.Assign(Src);
+    Small := TBitmap.Create;
+    Small.SetSize(40, 40);
+    if Small.Canvas.BeginScene then
+    try
+      Small.Canvas.Clear(TAlphaColors.Null);
+      Small.Canvas.DrawBitmap(Src, Src.Bounds, RectF(0, 0, 40, 40), 1, False);
+    finally
+      Small.Canvas.EndScene;
+    end;
+    BoxBlurBitmap(Small, 3);
+    BoxBlurBitmap(Small, 3);
+    FreeAndNil(FAudioBlur);
+    FAudioBlur := Small;
+    Small := nil;
+  finally
+    Small.Free;
+    Src.Free;
+  end;
+  if Assigned(FAudioCoverHost) then
+    FAudioCoverHost.Visible := True;
+  if Assigned(FAudioCol) then
+    FAudioCol.Margins.Left := 12;
+  if Assigned(FAudioBg) then
+    FAudioBg.Repaint;
+end;
+
 procedure TFilePreview.ShowMediaChrome(AAudio: Boolean);
 var
-  Path: string;
+  Path, ReadAt: string;
   Gen: Integer;
 begin
   FIsAudio := AAudio;
@@ -8939,6 +9572,7 @@ begin
   RestoreMediaBarButtons;
   FVidCropping := False;
   FVidCropDrag := -1;
+  HideVolPercent(False);
   CloseMediaVolume;
   HideVidWork;
   if Assigned(FVidStill) then
@@ -8984,6 +9618,12 @@ begin
     FWaveBox.Visible := AAudio;
     FWaveBox.BringToFront;
   end;
+  if Assigned(FAudioHead) then
+  begin
+    if not AAudio then
+      ResetAudioCover;
+    FAudioHead.Visible := AAudio;
+  end;
 {$IFDEF MSWINDOWS}
   HideHostWnd;
   if AAudio and Assigned(FMpv) then
@@ -9013,10 +9653,11 @@ begin
     FSyncTimer.Enabled := True;
   end;
   Path := FPath;
+  ReadAt := AudioSourcePath;
   Gen := FLoadGen;
-  if Path <> '' then
+  if ReadAt <> '' then
   begin
-    FMediaDur := ProbeMediaDuration(Path);
+    FMediaDur := ProbeMediaDuration(ReadAt);
 {$IFDEF MSWINDOWS}
     if Assigned(FMpv) and FMpv.HasEngine then
     begin
@@ -9031,13 +9672,13 @@ begin
       FTrimB := 0;
     FMediaPos := 0;
   end;
-  if AAudio and (Path <> '') then
+  if AAudio and (ReadAt <> '') then
     TThread.CreateAnonymousThread(
       procedure
       var
         Peaks: TArray<Single>;
       begin
-        Peaks := BuildWavePeaks(Path, 180);
+        Peaks := BuildWavePeaks(ReadAt, 180);
         TThread.Queue(nil,
           procedure
           begin
@@ -9046,9 +9687,86 @@ begin
               FWave := Peaks;
               if Assigned(FWaveBox) then
                 FWaveBox.Repaint;
-            end;
+            end
+            else
+              ReleaseStaleAudioTemp(ReadAt);
           end);
       end).Start;
+  if AAudio and Assigned(FAudioHead) then
+  begin
+    ResetAudioCover;
+    SetAudioTexts(
+      ChangeFileExt(ExtractFileName(StringReplace(Path, '/', '\', [rfReplaceAll])), ''),
+      '',
+      AudioFactLine(UpperCase(Copy(ExtractFileExt(Path), 2, 16)), 0, FMediaDur));
+    if not IsRemotePath(Path) then
+      TThread.CreateAnonymousThread(
+        procedure
+        var
+          Info: TAudioInfo;
+          Raw: TBytes;
+          W, H: Integer;
+          HasCover, NeedCom: Boolean;
+        begin
+          Info := Default(TAudioInfo);
+          HasCover := False;
+          W := 0;
+          H := 0;
+          {$IFDEF MSWINDOWS}
+          NeedCom := CoInitializeEx(nil, COINIT_APARTMENTTHREADED) = S_OK;
+          {$ELSE}
+          NeedCom := False;
+          {$ENDIF}
+          try
+            try
+              Info := ReadAudioInfo(ReadAt);
+              {$IFDEF MSWINDOWS}
+              HasCover := GetFileThumbnailOnly(ReadAt, 256, Raw, W, H);
+              {$ENDIF}
+            except
+              HasCover := False;
+              SetLength(Raw, 0);
+            end;
+            if not HasCover then
+            begin
+              SetLength(Raw, 0);
+              W := 0;
+              H := 0;
+            end;
+            TThread.Queue(nil,
+              procedure
+              var
+                LineDur: Double;
+                Fmt: string;
+              begin
+                if FDestroying or (FLoadGen <> Gen) or not FIsAudio then
+                begin
+                  ReleaseStaleAudioTemp(ReadAt);
+                  Exit;
+                end;
+                if Info.Title = '' then
+                  Info.Title := ChangeFileExt(ExtractFileName(Path), '');
+                Fmt := Info.Format;
+                if Fmt = '' then
+                  Fmt := UpperCase(Copy(ExtractFileExt(Path), 2, 16));
+                LineDur := Info.Duration;
+                if LineDur <= 0.05 then
+                  LineDur := FMediaDur;
+                SetAudioTexts(Info.Title, Info.Artist,
+                  AudioFactLine(Fmt, Info.Bitrate, LineDur));
+                if HasCover and (W >= 2) and (H >= 2) then
+                  ShowAudioCover(Raw, W, H)
+                else
+                  ResetAudioCover;
+              end);
+          finally
+            {$IFDEF MSWINDOWS}
+            if NeedCom then
+              CoUninitialize;
+            {$ENDIF}
+          end;
+        end).Start;
+  end;
   UpdateMediaHud;
 end;
 
@@ -9060,6 +9778,7 @@ begin
   FTrimTip := 0;
   if Assigned(FTrimTipHost) then
     FTrimTipHost.Visible := False;
+  HideVolPercent(False);
   CloseMediaVolume;
   FVidEdit := False;
   RestoreMediaBarButtons;
@@ -9098,6 +9817,11 @@ begin
     FMediaBar.Visible := False;
   if Assigned(FWaveBox) then
     FWaveBox.Visible := False;
+  if Assigned(FAudioHead) then
+  begin
+    ResetAudioCover;
+    FAudioHead.Visible := False;
+  end;
   if Assigned(FMeta) then
     FMeta.Visible := True;
   if Assigned(FKindText) then
@@ -9289,6 +10013,8 @@ begin
     FSaveFmt.Items.Add('WebP');
     FSaveFmt.Items.Add('BMP');
     FSaveFmt.Items.Add('ICO');
+    if GlobalUseSkia then
+      FSaveFmt.Items.Add('PDF');
     FSaveFmt.ItemIndex := 0;
   finally
     FSaveSilence := False;
@@ -9392,6 +10118,7 @@ begin
     Exit;
   if not (FIsAudio or FIsVideo) then
     Exit;
+  HideVolPercent(False);
   CloseMediaVolume;
   FSaveMedia := True;
   FSaveFont := False;
@@ -9532,6 +10259,82 @@ begin
     end).Start;
 end;
 
+procedure TFilePreview.SaveRingTick(Sender: TObject);
+begin
+  if Assigned(FSaveRing) then
+    FSaveRing.Enabled := False;
+  if Assigned(FBtnSaveClip) and FBtnSaveClip.Busy then
+    FBtnSaveClip.EndBusy;
+end;
+
+procedure TFilePreview.ArmSaveRing;
+begin
+  if FSaveRing = nil then
+  begin
+    FSaveRing := TTimer.Create(Self);
+    FSaveRing.Interval := 1500;
+    FSaveRing.Enabled := False;
+    FSaveRing.OnTimer := SaveRingTick;
+  end;
+  if Assigned(FBtnSaveClip) and not FBtnSaveClip.Busy then
+    FBtnSaveClip.StartBusy;
+  FSaveRing.Enabled := False;
+  FSaveRing.Enabled := True;
+end;
+
+function TFilePreview.EnqueueMediaEncode(const ASrc, APath: string;
+  AKind: Integer; ACopyOnly, AFull: Boolean; A0, B0: Double;
+  ACrf, ABitrate: Integer; const AVf: string): Boolean;
+var
+  Exe, Params, Dest, Err, FailKey, CopySrc: string;
+  Dur: Double;
+begin
+  Result := False;
+  Exe := '';
+  Params := '';
+  Dest := APath;
+  Err := '';
+  FailKey := 'meta.encodefail';
+  CopySrc := '';
+  Dur := Max(0, B0 - A0);
+  if AKind = 2 then
+  begin
+    FailKey := 'meta.audiofail';
+    if not PlanAudioExport(ASrc, APath, A0, B0, ABitrate, Exe, Params, Dest, Err) then
+    begin
+      if Err <> '' then
+        ShowInfo(Err);
+      Exit;
+    end;
+  end
+  else if ACopyOnly and AFull and
+    SameText(ExtractFileExt(ASrc), ExtractFileExt(APath)) then
+  begin
+    FailKey := 'meta.copyfail';
+    CopySrc := ASrc;
+    Dest := APath;
+  end
+  else if ACopyOnly and (A0 <= 0.05) then
+  begin
+    FailKey := 'meta.copyfail';
+    if not PlanClipCopy(ASrc, APath, A0, B0, Exe, Params, Err) then
+    begin
+      if Err <> '' then
+        ShowInfo(Err);
+      Exit;
+    end;
+  end
+  else if not PlanClipEncode(ASrc, APath, A0, B0, ACrf, AVf, Exe, Params, Err) then
+  begin
+    if Err <> '' then
+      ShowInfo(Err);
+    Exit;
+  end;
+  EncodeHubAdd(Self, ExtractFileName(Dest), Exe, Params, Dest, FailKey, CopySrc,
+    Dur, IfThen(AKind = 2, 32, 0));
+  Result := True;
+end;
+
 procedure TFilePreview.CommitMediaSave;
 var
   Path, Src, Err, Vf: string;
@@ -9613,6 +10416,16 @@ begin
     end;
   {$ENDIF}
   CloseSaveCard;
+  {$IFDEF MSWINDOWS}
+  { Кадр лишається на кнопці: він короткий. Ролик і аудіо йдуть у чергу. }
+  if Kind <> 1 then
+  begin
+    if EnqueueMediaEncode(Src, Path, Kind, CopyOnly, Full, A0, B0, Crf,
+      Bitrate, Vf) then
+      ArmSaveRing;
+    Exit;
+  end;
+  {$ENDIF}
   FExporting := True;
   if Assigned(FBtnSaveClip) then
     FBtnSaveClip.StartBusy;
@@ -10080,7 +10893,7 @@ begin
     if D <= 0 then
       D := FMediaDur;
     if D <= 0 then
-      D := ProbeMediaDuration(FPath);
+      D := ProbeMediaDuration(AudioSourcePath);
     if D > 0 then
     begin
       FMediaDur := D;
@@ -10120,6 +10933,8 @@ begin
   PlaceTrimTip;
   if FVolOpen then
     PlaceVolPop;
+  if Assigned(FVolPctHost) and FVolPctHost.Visible then
+    PlaceVolPercent;
   RefreshVideoLabel;
 end;
 
@@ -12448,6 +13263,7 @@ begin
     isfWebp: Result := '.webp';
     isfBmp: Result := '.bmp';
     isfIco: Result := '.ico';
+    isfPdf: Result := '.pdf';
   else
     Result := '.png';
   end;
@@ -12562,6 +13378,12 @@ begin
   end;
   if Assigned(FSaveQual) then
     FSaveQual.Visible := ShowQ;
+  if Assigned(FSaveQualBar) then
+  begin
+    FSaveQualBar.Visible := ShowQ;
+    if not ShowQ then
+      FSaveQualDrag := False;
+  end;
   CW := FSaveShade.Width;
   if CW > 460 then
     W := 420
@@ -12572,10 +13394,9 @@ begin
     H := H + 32 + 8;
   if ShowRange then
     H := H + 18 + 8;
-  if ShowQ then
-    H := H + 16 + 32 + 8;
-  if Assigned(FSaveExists) and FSaveExists.Visible then
-    H := H + 22;
+  { Quality and "file exists" rows stay reserved so the card does not jump. }
+  H := H + 16 + 32 + 8;
+  H := H + 22;
   if Assigned(FSaveNote) and FSaveNote.Visible then
     H := H + 20;
   FSaveCard.SetBounds((FSaveShade.Width - W) / 2,
@@ -12608,14 +13429,13 @@ begin
   if Assigned(FSaveFmt) then
     FSaveFmt.SetBounds(20, Y, W - 40, 32);
   Y := Y + 32 + 10;
-  if ShowQ then
-  begin
-    if Assigned(FSaveQualLbl) then
-      FSaveQualLbl.SetBounds(20, Y + 6, 90, 20);
-    if Assigned(FSaveQual) then
-      FSaveQual.SetBounds(116, Y, 72, 32);
-    Y := Y + 32 + 8;
-  end;
+  if Assigned(FSaveQualLbl) then
+    FSaveQualLbl.SetBounds(20, Y + 6, 90, 20);
+  if Assigned(FSaveQual) then
+    FSaveQual.SetBounds(116, Y, 72, 32);
+  if Assigned(FSaveQualBar) then
+    FSaveQualBar.SetBounds(196, Y, Max(24, W - 216), 32);
+  Y := Y + 32 + 8;
   if Assigned(FSaveNameLbl) then
     FSaveNameLbl.SetBounds(20, Y, W - 40, 16);
   Y := Y + 16;
@@ -12627,11 +13447,9 @@ begin
   if Assigned(FSaveFolder) then
     FSaveFolder.SetBounds(20, Y, W - 20 - 96 - 12 - 20, 28);
   Y := Y + 28 + 6;
-  if Assigned(FSaveExists) and FSaveExists.Visible then
-  begin
+  if Assigned(FSaveExists) then
     FSaveExists.SetBounds(20, Y, W - 40, 18);
-    Y := Y + 22;
-  end;
+  Y := Y + 22;
   if Assigned(FSaveNote) and FSaveNote.Visible then
   begin
     FSaveNote.SetBounds(20, Y, W - 40, 16);
@@ -12642,6 +13460,8 @@ begin
     FSaveOk.SetBounds(W - 20 - 118, Y, 118, 32);
   if Assigned(FSaveCancel) then
     FSaveCancel.SetBounds(W - 20 - 118 - 8 - 96, Y, 96, 32);
+  if Assigned(FSaveQualBar) then
+    FSaveQualBar.Repaint;
 end;
 
 procedure TFilePreview.CloseSaveCard;
@@ -12930,6 +13750,32 @@ begin
 {$ENDIF}
 end;
 
+procedure TFilePreview.SaveFmtWheel(Sender: TObject; Shift: TShiftState;
+  WheelDelta: Integer; var Handled: Boolean);
+var
+  Ix: Integer;
+begin
+  Handled := True;
+  if not Assigned(FSaveFmt) or (FSaveFmt.Items.Count < 1) or (WheelDelta = 0) then
+    Exit;
+  Ix := FSaveFmt.ItemIndex;
+  if WheelDelta > 0 then
+  begin
+    if Ix > 0 then
+      Dec(Ix);
+  end
+  else if Ix < FSaveFmt.Items.Count - 1 then
+    Inc(Ix);
+  if Ix <> FSaveFmt.ItemIndex then
+    FSaveFmt.ItemIndex := Ix;
+end;
+
+procedure TFilePreview.SaveCardWheel(Sender: TObject; Shift: TShiftState;
+  WheelDelta: Integer; var Handled: Boolean);
+begin
+  Handled := True;
+end;
+
 procedure TFilePreview.SaveFormatChange(Sender: TObject);
 var
   Fmt: TImageSaveFormat;
@@ -13007,6 +13853,8 @@ begin
   if FSaveSilence then
     Exit;
   KeepDigits(FSaveQual, 3);
+  if Assigned(FSaveQualBar) then
+    FSaveQualBar.Repaint;
   if Sender = FSaveName then
   begin
     FSaveNameOwn := Trim(FSaveName.Text) <> '';
@@ -13014,6 +13862,125 @@ begin
     RefreshSaveExists;
     LayoutSaveCard(nil);
   end;
+end;
+
+function TFilePreview.SaveQualRange(out AMin, AMax: Integer): Boolean;
+var
+  Mode: Integer;
+begin
+  AMin := 1;
+  AMax := 100;
+  Result := False;
+  if FSaveFont then
+    Exit;
+  if FSaveMedia then
+    Mode := MediaQualMode
+  else if Assigned(FSaveFmt) and (FSaveFmt.ItemIndex in [Ord(isfJpeg), Ord(isfWebp)]) then
+    Mode := 1
+  else
+    Mode := 0;
+  if Mode = 2 then
+  begin
+    AMin := 64;
+    AMax := 320;
+    Result := True;
+  end
+  else if Mode = 1 then
+    Result := True;
+end;
+
+procedure TFilePreview.PaintSaveQual(Sender: TObject; Canvas: TCanvas);
+var
+  R, Track, FillR: TRectF;
+  MinV, MaxV, V: Integer;
+  S: string;
+  T, Cx, Cy: Single;
+begin
+  if not Assigned(FSaveQualBar) or not SaveQualRange(MinV, MaxV) or (MaxV <= MinV) then
+    Exit;
+  R := FSaveQualBar.LocalRect;
+  Cy := R.Top + R.Height / 2;
+  Track := TRectF.Create(R.Left + 8, Cy - 3, R.Right - 8, Cy + 3);
+  if Track.Width < 8 then
+    Exit;
+  S := '';
+  if Assigned(FSaveQual) then
+    S := Trim(FSaveQual.Text);
+  if S = '' then
+  begin
+    if MinV >= 64 then
+      V := 192
+    else
+      V := 90;
+  end
+  else
+    V := StrToIntDef(S, MinV);
+  V := EnsureRange(V, MinV, MaxV);
+  T := (V - MinV) / (MaxV - MinV);
+  Cx := Track.Left + T * Track.Width;
+  Canvas.Fill.Kind := TBrushKind.Solid;
+  Canvas.Fill.Color := FColors.ControlFill;
+  Canvas.FillRect(Track, 3, 3, AllCorners, 1);
+  FillR := TRectF.Create(Track.Left, Track.Top, Cx, Track.Bottom);
+  Canvas.Fill.Color := FColors.SelectionColor;
+  if FillR.Width > 0.5 then
+    Canvas.FillRect(FillR, 3, 3, AllCorners, 1);
+  Canvas.FillEllipse(TRectF.Create(Cx - 7, Cy - 7, Cx + 7, Cy + 7), 1);
+end;
+
+procedure TFilePreview.SaveQualFromX(X: Single);
+var
+  MinV, MaxV, V: Integer;
+  Track, T: Single;
+  Next: string;
+begin
+  if not Assigned(FSaveQualBar) or not Assigned(FSaveQual) then
+    Exit;
+  if not SaveQualRange(MinV, MaxV) or (MaxV <= MinV) then
+    Exit;
+  Track := FSaveQualBar.Width - 16;
+  if Track < 8 then
+    Exit;
+  T := EnsureRange((X - 8) / Track, 0, 1);
+  V := EnsureRange(MinV + Round(T * (MaxV - MinV)), MinV, MaxV);
+  Next := IntToStr(V);
+  if FSaveQual.Text <> Next then
+  begin
+    FSaveSilence := True;
+    try
+      FSaveQual.Text := Next;
+    finally
+      FSaveSilence := False;
+    end;
+  end;
+  FSaveQualBar.Repaint;
+end;
+
+procedure TFilePreview.SaveQualDown(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Single);
+begin
+  if Button <> TMouseButton.mbLeft then
+    Exit;
+  FSaveQualDrag := True;
+  if Assigned(FSaveQualBar) and Assigned(FSaveQualBar.Root) then
+    FSaveQualBar.Root.Captured := FSaveQualBar;
+  SaveQualFromX(X);
+end;
+
+procedure TFilePreview.SaveQualMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+begin
+  if FSaveQualDrag then
+    SaveQualFromX(X);
+end;
+
+procedure TFilePreview.SaveQualUp(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Single);
+begin
+  FSaveQualDrag := False;
+  if Assigned(FSaveQualBar) and Assigned(FSaveQualBar.Root) and
+     Assigned(FSaveQualBar.Root.Captured) and
+     (FSaveQualBar.Root.Captured.GetObject = FSaveQualBar) then
+    FSaveQualBar.Root.Captured := nil;
 end;
 
 procedure TFilePreview.SaveBrowseClick(Sender: TObject);
@@ -13055,12 +14022,67 @@ begin
   CloseSaveCard;
 end;
 
+function SaveSvgPdf(const ADom: ISkSVGDOM; AWidth, AHeight: Single;
+  const APath: string): Boolean;
+var
+  FS: TFileStream;
+  Doc: ISkDocument;
+  Canvas: ISkCanvas;
+  PageW, PageH: Single;
+  Dest: TRectF;
+begin
+  Result := False;
+  if not GlobalUseSkia or (ADom = nil) or (APath = '') or
+     (AWidth < 1) or (AHeight < 1) then
+    Exit;
+  PdfFitPage(AWidth, AHeight, PageW, PageH, Dest);
+  FS := TFileStream.Create(APath, fmCreate);
+  try
+    try
+      Doc := TSkDocument.MakePDF(FS);
+      if Doc = nil then
+        Exit;
+      Canvas := Doc.BeginPage(PageW, PageH);
+      if Canvas = nil then
+        Exit;
+      Canvas.Clear(TAlphaColors.White);
+      ADom.SetContainerSize(TSizeF.Create(Dest.Width, Dest.Height));
+      Canvas.Save;
+      try
+        Canvas.Translate(Dest.Left, Dest.Top);
+        ADom.Render(Canvas);
+      finally
+        Canvas.Restore;
+      end;
+      Doc.EndPage;
+      Doc.Close;
+      Result := FS.Size > 32;
+    except
+      Result := False;
+    end;
+  finally
+    Canvas := nil;
+    Doc := nil;
+    FS.Free;
+    try
+      ADom.SetContainerSize(TSizeF.Create(AWidth, AHeight));
+    except
+    end;
+    if not Result and TFile.Exists(APath) then
+      try
+        TFile.Delete(APath);
+      except
+      end;
+  end;
+end;
+
 procedure TFilePreview.CommitSave;
 var
   Path, Ext: string;
   Fmt: TImageSaveFormat;
   Q: Integer;
   Src: TBitmap;
+  Vector, Ok: Boolean;
 begin
   if FSaveFont then
   begin
@@ -13085,24 +14107,33 @@ begin
     LayoutSaveCard(nil);
     Exit;
   end;
-  if not EnsureOriginal then
-    Exit;
   Fmt := TImageSaveFormat(EnsureRange(FSaveFmt.ItemIndex, 0, Ord(High(TImageSaveFormat))));
+  Vector := (Fmt = isfPdf) and (FImgKind = ivSvg) and (Length(FImgOps) = 0) and
+    Assigned(FSvgDom) and (FViewW > 0) and (FViewH > 0);
+  if not Vector and not EnsureOriginal then
+    Exit;
   Q := StrToIntDef(Trim(FSaveQual.Text), 90);
   Q := EnsureRange(Q, 1, 100);
-  Src := TBitmap.Create;
+  Ext := ExtractFilePath(Path);
+  if (Ext <> '') and not TDirectory.Exists(Ext) then
+  begin
+    ShowToast(L('qv.toast.nofolder'));
+    Exit;
+  end;
+  Src := nil;
   try
-    if (Length(FImgOps) > 0) and Assigned(FImage) and (FImage.Bitmap.Width > 0) then
-      Src.Assign(FImage.Bitmap)
+    if Vector then
+      Ok := SaveSvgPdf(FSvgDom, FViewW, FViewH, Path)
     else
-      Src.Assign(FImgOriginal);
-    Ext := ExtractFilePath(Path);
-    if (Ext <> '') and not TDirectory.Exists(Ext) then
     begin
-      ShowToast(L('qv.toast.nofolder'));
-      Exit;
+      Src := TBitmap.Create;
+      if (Length(FImgOps) > 0) and Assigned(FImage) and (FImage.Bitmap.Width > 0) then
+        Src.Assign(FImage.Bitmap)
+      else
+        Src.Assign(FImgOriginal);
+      Ok := SaveImage(Src, Path, Fmt, Q);
     end;
-    if SaveImage(Src, Path, Fmt, Q) then
+    if Ok then
     begin
       FImgDirty := False;
       FLastSaved := Path;
@@ -13411,6 +14442,8 @@ begin
     FSaveFmt.ApplyTheme(FColors);
   if Assigned(FSaveQual) then
     FSaveQual.ApplyTheme(FColors);
+  if Assigned(FSaveQualBar) then
+    FSaveQualBar.Repaint;
   if Assigned(FSaveName) then
     FSaveName.ApplyTheme(FColors);
   if Assigned(FSaveCancel) then
@@ -13742,6 +14775,7 @@ begin
   FSaveCard.YRadius := 8;
   FSaveCard.Stroke.Kind := TBrushKind.Solid;
   FSaveCard.Stroke.Thickness := 1;
+  FSaveCard.OnMouseWheel := SaveCardWheel;
   FSaveShadow := TShadowEffect.Create(FSaveCard);
   FSaveShadow.Parent := FSaveCard;
   ApplyFluentShadow(FSaveShadow, FColors.IsDark);
@@ -13767,8 +14801,11 @@ begin
   FSaveFmt.Items.Add('WebP');
   FSaveFmt.Items.Add('BMP');
   FSaveFmt.Items.Add('ICO');
+  if GlobalUseSkia then
+    FSaveFmt.Items.Add('PDF');
   FSaveFmt.ItemIndex := 0;
   FSaveFmt.OnSelChange := SaveFormatChange;
+  FSaveFmt.OnClosedWheel := SaveFmtWheel;
   FSaveQualLbl := TText.Create(Self);
   FSaveQualLbl.Parent := FSaveCard;
   FSaveQualLbl.Align := TAlignLayout.None;
@@ -13782,6 +14819,15 @@ begin
   FSaveQual.Text := '90';
   FSaveQual.OnChange := SaveNameChange;
   FSaveQual.OnCancel := SaveCancelClick;
+  FSaveQualBar := TPaintBox.Create(Self);
+  FSaveQualBar.Parent := FSaveCard;
+  FSaveQualBar.Align := TAlignLayout.None;
+  FSaveQualBar.HitTest := True;
+  FSaveQualBar.OnPaint := PaintSaveQual;
+  FSaveQualBar.OnMouseDown := SaveQualDown;
+  FSaveQualBar.OnMouseMove := SaveQualMove;
+  FSaveQualBar.OnMouseUp := SaveQualUp;
+  FSaveQualDrag := False;
   FSaveNameLbl := TText.Create(Self);
   FSaveNameLbl.Parent := FSaveCard;
   FSaveNameLbl.Align := TAlignLayout.None;
@@ -13791,7 +14837,8 @@ begin
   FSaveName := TFluentEdit.Create(Self);
   FSaveName.Parent := FSaveCard;
   FSaveName.Align := TAlignLayout.None;
-  FSaveName.FillMode := fefSolid;
+  FSaveName.FillMode := fefInput;
+  FSaveName.WheelScroll := False;
   FSaveName.OnChange := SaveNameChange;
   FSaveName.OnSubmit := ImgSaveClick;
   FSaveName.OnCancel := SaveCancelClick;
@@ -13895,7 +14942,10 @@ end;
 procedure TFilePreview.HideHostWnd;
 begin
   if FHostWnd <> 0 then
+  begin
+    EnableWindow(FHostWnd, False);
     ShowWindow(FHostWnd, SW_HIDE);
+  end;
   FSyncTimer.Enabled := False;
   FUsingNative := False;
 end;
@@ -13975,7 +15025,7 @@ end;
 procedure TFilePreview.SyncHostWnd;
 var
   Form: TCommonCustomForm;
-  R, Hole: TRectF;
+  R: TRectF;
   P1, P2, S1, S2: TPointF;
   WR: TRect;
   ParentWnd: HWND;
@@ -14019,18 +15069,7 @@ begin
       FMpv.SetBoundsScreen(ScreenR)
     else
       FMpv.SetBoundsScreen(TRect.Create(0, 0, 0, 0));
-    if not FVideoFull then
-    begin
-      if FVolOpen and not VidWorkOn and Assigned(FVolPop) and FVolPop.Visible and
-         not (Assigned(FSaveShade) and FSaveShade.Visible) then
-      begin
-        Hole := CtrlScreenRect(FVolPop);
-        FMpv.SetScreenHole(TRect.Create(Round(Hole.Left), Round(Hole.Top),
-          Round(Hole.Right), Round(Hole.Bottom)), True);
-      end
-      else
-        FMpv.SetScreenHole(TRect.Create(0, 0, 0, 0), False);
-    end;
+    ApplyVolScreenHole;
   end;
 {$ENDIF}
 
@@ -14199,6 +15238,7 @@ begin
   end;
   FUsingNative := True;
   ShowWindow(FHostWnd, SW_SHOW);
+  EnableWindow(FHostWnd, True);
   SyncHostWnd;
   R := TRect.Create(0, 0, 100, 100);
   FHandler.SetWindow(FHostWnd, R);
@@ -14850,8 +15890,11 @@ begin
   Inc(FLoadGen);
   FLastSaved := '';
   HaveStamp := ReadPreviewStamp(APath, Age, Sz);
+  if (not HaveStamp) and IsAudioMetaExt(LowerCase(ExtractFileExt(APath))) then
+    HaveStamp := ArchiveAudioStamp(APath, Age, Sz);
   if SameText(APath, FPath) and (APath <> '') and not AnimIsPlaying and
-     HaveStamp and SamePreviewStamp(Age, FStampAge, Sz, FStampSize) then
+     HaveStamp and SamePreviewStamp(Age, FStampAge, Sz, FStampSize) and
+     ((FAudioTemp = '') or TFile.Exists(FAudioTemp)) then
     Exit;
   if not SameText(APath, FPath) then
   begin
@@ -14866,7 +15909,7 @@ begin
   except
     StopAnim;
   end;
-  Local := APath;
+  DropAudioTemp;
   FPath := APath;
   FStampAge := Age;
   FStampSize := Sz;
@@ -14877,10 +15920,23 @@ begin
     Exit;
   end;
 
-  if (not TFile.Exists(Local)) and (not TDirectory.Exists(Local)) then
-    MaterializeFile(APath, Local);
-  if Local = '' then
+  if PrepareArchiveAudio(APath, Local) then
+  begin
+    if Local = '' then
+    begin
+      FTitle.Text := ExtractFileName(ExcludeTrailingPathDelimiter(APath));
+      ShowInfoKey('qv.unavailable');
+      Exit;
+    end;
+  end
+  else
+  begin
     Local := APath;
+    if (not TFile.Exists(Local)) and (not TDirectory.Exists(Local)) then
+      MaterializeFile(APath, Local);
+    if Local = '' then
+      Local := APath;
+  end;
 
   FTitle.Text := ExtractFileName(ExcludeTrailingPathDelimiter(APath));
   ShowMeta(Local);
@@ -15601,8 +16657,9 @@ end;
 
 procedure TFilePreview.VolumeWheel(Sender: TObject; Shift: TShiftState;
   WheelDelta: Integer; var Handled: Boolean);
-{$IFDEF MSWINDOWS}
 var
+  OnButton: Boolean;
+{$IFDEF MSWINDOWS}
   P: TPoint;
   S: TPointF;
 {$ENDIF}
@@ -15611,14 +16668,15 @@ begin
     Exit;
   if Assigned(FSaveShade) and FSaveShade.Visible then
     Exit;
+  OnButton := Sender = FBtnVolume;
   if Sender = FVolShade then
   begin
     {$IFDEF MSWINDOWS}
     if not GetCursorPos(P) then
       Exit;
     S := TPointF.Create(P.X, P.Y);
-    if not CtrlScreenRect(FBtnVolume).Contains(S) and
-       not CtrlScreenRect(FVolPop).Contains(S) then
+    OnButton := Assigned(FBtnVolume) and CtrlScreenRect(FBtnVolume).Contains(S);
+    if not OnButton and not (Assigned(FVolPop) and CtrlScreenRect(FVolPop).Contains(S)) then
       Exit;
     {$ELSE}
     Exit;
@@ -15626,6 +16684,8 @@ begin
   end;
   Handled := True;
   SetUiVolume(FUiVol + (WheelDelta / 120) * 0.05);
+  if OnButton then
+    ShowVolPercent;
 end;
 
 procedure TFilePreview.CloseMediaVolume;
@@ -15635,13 +16695,11 @@ begin
     FVolShade.Visible := False;
   if Assigned(FVolPop) then
     FVolPop.Visible := False;
-  if not FVolOpen then
-    Exit;
   FVolOpen := False;
-  {$IFDEF MSWINDOWS}
-  if Assigned(FMpv) then
-    FMpv.SetScreenHole(TRect.Create(0, 0, 0, 0), False);
-  {$ENDIF}
+  if Assigned(FVolPctHost) and FVolPctHost.Visible then
+    PlaceVolPercent;
+  if not FDestroying then
+    ApplyVolScreenHole;
 end;
 
 procedure TFilePreview.PlaceVolPop;
@@ -15662,6 +16720,116 @@ begin
   if X + FVolPop.Width > Width - 4 then
     X := Width - FVolPop.Width - 4;
   FVolPop.SetBounds(X, Y, 46, 148);
+end;
+
+procedure TFilePreview.ShowVolPercent;
+var
+  N: Integer;
+begin
+  if FDestroying or not Assigned(FVolPctHost) or not Assigned(FVolPctText) then
+    Exit;
+  if not (FIsAudio or FIsVideo) then
+    Exit;
+  if Assigned(FSaveShade) and FSaveShade.Visible then
+    Exit;
+  N := EnsureRange(Round(FUiVol * 100), 0, 100);
+  FVolPctText.Text := Format('%d%%', [N]);
+  FVolPctHost.Visible := True;
+  PlaceVolPercent;
+  FVolPctHost.BringToFront;
+  if Assigned(FVolPctTimer) then
+  begin
+    FVolPctTimer.Enabled := False;
+    FVolPctTimer.Enabled := True;
+  end;
+  ApplyVolScreenHole;
+end;
+
+procedure TFilePreview.PlaceVolPercent;
+var
+  Anchor: TControl;
+  P: TPointF;
+  X, Y: Single;
+begin
+  if not Assigned(FVolPctHost) or not FVolPctHost.Visible or not Assigned(FBtnVolume) then
+    Exit;
+  if FVolOpen and Assigned(FVolPop) and FVolPop.Visible then
+    Anchor := FVolPop
+  else
+    Anchor := FBtnVolume;
+  P := AbsoluteToLocal(Anchor.LocalToAbsolute(TPointF.Create(Anchor.Width / 2, 0)));
+  X := P.X - FVolPctHost.Width / 2;
+  Y := P.Y - FVolPctHost.Height - 6;
+  if X < 4 then
+    X := 4;
+  if Y < 4 then
+    Y := 4;
+  if X + FVolPctHost.Width > Width - 4 then
+    X := Width - FVolPctHost.Width - 4;
+  FVolPctHost.SetBounds(X, Y, FVolPctHost.Width, FVolPctHost.Height);
+end;
+
+procedure TFilePreview.HideVolPercent(AUpdateHole: Boolean);
+begin
+  if Assigned(FVolPctTimer) then
+    FVolPctTimer.Enabled := False;
+  if Assigned(FVolPctHost) then
+    FVolPctHost.Visible := False;
+  if AUpdateHole and not FDestroying then
+    ApplyVolScreenHole;
+end;
+
+procedure TFilePreview.VolPctTick(Sender: TObject);
+begin
+  HideVolPercent;
+end;
+
+procedure TFilePreview.ApplyVolScreenHole;
+{$IFDEF MSWINDOWS}
+var
+  Hole, A, B: TRect;
+  HasA, HasB: Boolean;
+  Rf: TRectF;
+{$ENDIF}
+begin
+{$IFDEF MSWINDOWS}
+  { Дочернее окно mpv закрывает FMX над полосой. Одна дырка на слайдер и процент. }
+  if FDestroying or FVideoFull or not FUsingMpv or not FIsVideo or not Assigned(FMpv) then
+    Exit;
+  if VidWorkOn or (Assigned(FSaveShade) and FSaveShade.Visible) then
+  begin
+    FMpv.SetScreenHole(TRect.Create(0, 0, 0, 0), False);
+    Exit;
+  end;
+  HasA := False;
+  HasB := False;
+  A := TRect.Create(0, 0, 0, 0);
+  B := A;
+  if FVolOpen and Assigned(FVolPop) and FVolPop.Visible then
+  begin
+    Rf := CtrlScreenRect(FVolPop);
+    A := TRect.Create(Round(Rf.Left), Round(Rf.Top), Round(Rf.Right), Round(Rf.Bottom));
+    HasA := (A.Right > A.Left) and (A.Bottom > A.Top);
+  end;
+  if Assigned(FVolPctHost) and FVolPctHost.Visible then
+  begin
+    Rf := CtrlScreenRect(FVolPctHost);
+    B := TRect.Create(Round(Rf.Left), Round(Rf.Top), Round(Rf.Right), Round(Rf.Bottom));
+    HasB := (B.Right > B.Left) and (B.Bottom > B.Top);
+  end;
+  if HasA and HasB then
+  begin
+    if not Winapi.Windows.UnionRect(Hole, A, B) then
+      Hole := A;
+    FMpv.SetScreenHole(Hole, True);
+  end
+  else if HasA then
+    FMpv.SetScreenHole(A, True)
+  else if HasB then
+    FMpv.SetScreenHole(B, True)
+  else
+    FMpv.SetScreenHole(TRect.Create(0, 0, 0, 0), False);
+{$ENDIF}
 end;
 
 procedure TFilePreview.VolumeClick(Sender: TObject);
@@ -15692,6 +16860,11 @@ begin
     FVolPop.Visible := True;
     PlaceVolPop;
     FVolPop.BringToFront;
+  end;
+  if Assigned(FVolPctHost) and FVolPctHost.Visible then
+  begin
+    PlaceVolPercent;
+    FVolPctHost.BringToFront;
   end;
   UpdateVolIcon;
   if Assigned(FVolTrack) then
@@ -15968,6 +17141,7 @@ begin
     LeaveVidEdit;
     Exit;
   end;
+  HideVolPercent(False);
   CloseMediaVolume;
   if not FMediaPaused then
   begin
@@ -16953,6 +18127,13 @@ begin
     FVolPop.Fill.Color := AColors.CardBackground;
     FVolPop.Stroke.Color := AColors.CardStroke;
   end;
+  if Assigned(FVolPctHost) then
+  begin
+    FVolPctHost.Fill.Color := AColors.CardBackground;
+    FVolPctHost.Stroke.Color := AColors.CardStroke;
+  end;
+  if Assigned(FVolPctText) then
+    FVolPctText.TextSettings.FontColor := AColors.TextColor;
   if Assigned(FVolTrack) then
     FVolTrack.Repaint;
   if Assigned(FBtnSaveClip) then
@@ -16969,11 +18150,653 @@ begin
     FSaveRange.TextSettings.FontColor := AColors.SubTextColor;
   if Assigned(FTimeText) then
     FTimeText.TextSettings.FontColor := AColors.SubTextColor;
+  if Assigned(FAudioTitle) then
+    FAudioTitle.TextSettings.FontColor := AColors.TextColor;
+  if Assigned(FAudioArtist) then
+    FAudioArtist.TextSettings.FontColor := AColors.SubTextColor;
+  if Assigned(FAudioLine) then
+    FAudioLine.TextSettings.FontColor := AColors.SubTextColor;
+  if Assigned(FAudioBg) then
+    FAudioBg.Repaint;
   if Assigned(FWaveBox) then
     FWaveBox.Repaint;
   if Assigned(FSeekBox) then
     FSeekBox.Repaint;
   SyncMemoScroll;
 end;
+
+type
+  TEncodeJob = class
+    Id: Integer;
+    Name: string;
+    Exe: string;
+    Params: string;
+    Dest: string;
+    FailKey: string;
+    CopySrc: string;
+    DurSec: Double;
+    MinSize: Int64;
+    Percent: Integer;
+    Cancel: Integer;
+    Started: Boolean;
+    Running: Boolean;
+    Failed: Boolean;
+    Ok: Boolean;
+    Ended: Boolean;
+    Error: string;
+    ErrTail: string;
+    Proc: THandle;
+    Preview: TFilePreview;
+  end;
+
+var
+  GEncodeLock: TCriticalSection;
+  GEncodeJobs: TObjectList<TEncodeJob>;
+  GEncodeLive: TList<TFilePreview>;
+  GEncodeToasts: TStringList;
+  GEncodeNextId: Integer;
+  GEncodeStop: Boolean;
+
+procedure EncodeHubPump; forward;
+procedure EncodeHubFinish(AJob: TEncodeJob); forward;
+
+procedure EncodeLock;
+begin
+  if GEncodeLock = nil then
+    GEncodeLock := TCriticalSection.Create;
+  GEncodeLock.Enter;
+end;
+
+procedure EncodeUnlock;
+begin
+  GEncodeLock.Leave;
+end;
+
+procedure EncodeEnsure;
+begin
+  if GEncodeJobs = nil then
+    GEncodeJobs := TObjectList<TEncodeJob>.Create(False);
+  if GEncodeLive = nil then
+    GEncodeLive := TList<TFilePreview>.Create;
+  if GEncodeToasts = nil then
+    GEncodeToasts := TStringList.Create;
+end;
+
+function EncodeFind(AId: Integer): TEncodeJob;
+var
+  I: Integer;
+begin
+  Result := nil;
+  if GEncodeJobs = nil then
+    Exit;
+  for I := 0 to GEncodeJobs.Count - 1 do
+    if GEncodeJobs[I].Id = AId then
+      Exit(GEncodeJobs[I]);
+end;
+
+procedure EncodeShowToast(APrefer: TFilePreview; const AName: string);
+var
+  P: TFilePreview;
+begin
+  if AName = '' then
+    Exit;
+  if (APrefer <> nil) and (not APrefer.FDestroying) and APrefer.Visible then
+  begin
+    APrefer.ShowToast(AName);
+    Exit;
+  end;
+  if GEncodeLive <> nil then
+    for P in GEncodeLive do
+      if (not P.FDestroying) and P.Visible then
+      begin
+        P.ShowToast(AName);
+        Exit;
+      end;
+  EncodeEnsure;
+  GEncodeToasts.Add(AName);
+end;
+
+procedure EncodeHubWatch(APreview: TFilePreview);
+begin
+  if APreview = nil then
+    Exit;
+  EncodeEnsure;
+  if GEncodeLive.IndexOf(APreview) < 0 then
+    GEncodeLive.Add(APreview);
+end;
+
+procedure EncodeHubUnwatch(APreview: TFilePreview);
+var
+  I: Integer;
+begin
+  if GEncodeLive <> nil then
+    GEncodeLive.Remove(APreview);
+  if GEncodeJobs = nil then
+    Exit;
+  EncodeLock;
+  try
+    for I := 0 to GEncodeJobs.Count - 1 do
+      if GEncodeJobs[I].Preview = APreview then
+        GEncodeJobs[I].Preview := nil;
+  finally
+    EncodeUnlock;
+  end;
+end;
+
+function EncodeHubCount: Integer;
+begin
+  Result := 0;
+  if GEncodeJobs = nil then
+    Exit;
+  EncodeLock;
+  try
+    Result := GEncodeJobs.Count;
+  finally
+    EncodeUnlock;
+  end;
+end;
+
+function EncodeHubView(AIndex: Integer): TEncodeView;
+var
+  J: TEncodeJob;
+begin
+  Result := Default(TEncodeView);
+  if GEncodeJobs = nil then
+    Exit;
+  EncodeLock;
+  try
+    if (AIndex < 0) or (AIndex >= GEncodeJobs.Count) then
+      Exit;
+    J := GEncodeJobs[AIndex];
+    Result.Id := J.Id;
+    Result.Name := J.Name;
+    Result.Percent := J.Percent;
+    Result.Queued := not J.Started;
+    Result.Failed := J.Failed;
+    Result.Error := J.Error;
+    Result.Spin := J.Started and (not J.Failed) and (J.CopySrc = '') and
+      (J.DurSec <= 0.05);
+  finally
+    EncodeUnlock;
+  end;
+end;
+
+function EncodeHubTakeToast: string;
+begin
+  Result := '';
+  if (GEncodeToasts = nil) or (GEncodeToasts.Count = 0) then
+    Exit;
+  EncodeLock;
+  try
+    if GEncodeToasts.Count = 0 then
+      Exit;
+    Result := GEncodeToasts[0];
+    GEncodeToasts.Delete(0);
+  finally
+    EncodeUnlock;
+  end;
+end;
+
+procedure EncodeHubCancel(AId: Integer);
+var
+  J: TEncodeJob;
+begin
+  if GEncodeJobs = nil then
+    Exit;
+  EncodeLock;
+  try
+    J := EncodeFind(AId);
+    if J = nil then
+      Exit;
+    if J.Failed or not J.Started then
+    begin
+      GEncodeJobs.Remove(J);
+      J.Free;
+      Exit;
+    end;
+    TInterlocked.Exchange(J.Cancel, 1);
+    if J.Proc <> 0 then
+      TerminateProcess(J.Proc, 1);
+  finally
+    EncodeUnlock;
+  end;
+end;
+
+procedure EncodeDropPartial(const ADest: string);
+begin
+  if (ADest = '') or not TFile.Exists(ADest) then
+    Exit;
+  try
+    TFile.Delete(ADest);
+  except
+  end;
+end;
+
+{$IFDEF MSWINDOWS}
+function EncodeCopyProgress(TotalFileSize, TotalBytesTransferred, StreamSize,
+  StreamBytesTransferred: Int64; dwStreamNumber, dwCallbackReason: DWORD;
+  hSourceFile, hDestinationFile: THandle; lpData: Pointer): DWORD; stdcall;
+var
+  J: TEncodeJob;
+begin
+  J := TEncodeJob(lpData);
+  if (J = nil) or (J.Cancel <> 0) then
+    Exit(1);
+  if TotalFileSize > 0 then
+    J.Percent := EnsureRange(Round(100 * TotalBytesTransferred / TotalFileSize), 0, 99);
+  Result := 0;
+end;
+
+procedure EncodeEatLine(AJob: TEncodeJob; const ALine: string; AStdErr: Boolean);
+var
+  P: Integer;
+  Key, Val, Line: string;
+  Us: Int64;
+  DurUs: Double;
+begin
+  Line := Trim(ALine);
+  if Line = '' then
+    Exit;
+  if AStdErr then
+  begin
+    if Length(Line) > 240 then
+      Line := Copy(Line, 1, 240);
+    AJob.ErrTail := Line;
+    Exit;
+  end;
+  P := Pos('=', Line);
+  if P < 2 then
+    Exit;
+  Key := Copy(Line, 1, P - 1);
+  Val := Trim(Copy(Line, P + 1, MaxInt));
+  if Key = 'out_time_ms' then
+  begin
+    { У ffmpeg це мікросекунди, попри назву поля. }
+    Us := StrToInt64Def(Val, 0);
+    if Us < 0 then
+      Us := 0;
+    DurUs := AJob.DurSec * 1000000;
+    if DurUs > 1 then
+      AJob.Percent := EnsureRange(Round(100 * Us / DurUs), 0, 99);
+  end
+  else if (Key = 'progress') and (Val = 'end') then
+  begin
+    AJob.Ended := True;
+    AJob.Percent := 100;
+  end;
+end;
+
+procedure EncodeDrain(APipe: THandle; var APending: string; AJob: TEncodeJob;
+  AStdErr: Boolean);
+var
+  Avail, Got: DWORD;
+  Buf: array[0..4095] of Byte;
+  Raw: TBytes;
+  P: Integer;
+  Chunk, Line: string;
+begin
+  if APipe = 0 then
+    Exit;
+  repeat
+    Avail := 0;
+    if not PeekNamedPipe(APipe, nil, 0, nil, @Avail, nil) then
+      Break;
+    if Avail = 0 then
+      Break;
+    if Avail > SizeOf(Buf) then
+      Avail := SizeOf(Buf);
+    Got := 0;
+    if not ReadFile(APipe, Buf[0], Avail, Got, nil) or (Got = 0) then
+      Break;
+    SetLength(Raw, Got);
+    Move(Buf[0], Raw[0], Got);
+    Chunk := TEncoding.UTF8.GetString(Raw);
+    APending := APending + Chunk;
+    if Length(APending) > 65536 then
+      Delete(APending, 1, Length(APending) - 4096);
+    repeat
+      P := Pos(#10, APending);
+      if P = 0 then
+        Break;
+      Line := Copy(APending, 1, P - 1);
+      Delete(APending, 1, P);
+      EncodeEatLine(AJob, Line, AStdErr);
+    until False;
+  until False;
+end;
+
+procedure EncodeRunCopy(AJob: TEncodeJob);
+var
+  Ok: Boolean;
+begin
+  if AJob.Cancel <> 0 then
+    Exit;
+  Ok := CopyFileEx(PWideChar(AJob.CopySrc), PWideChar(AJob.Dest),
+    TFNProgressRoutine(@EncodeCopyProgress), AJob, nil, 0);
+  if AJob.Cancel <> 0 then
+  begin
+    EncodeDropPartial(AJob.Dest);
+    Exit;
+  end;
+  AJob.Ok := Ok and TFile.Exists(AJob.Dest) and (TFile.GetSize(AJob.Dest) > AJob.MinSize);
+  if AJob.Ok then
+    AJob.Percent := 100;
+end;
+
+procedure EncodeRunFfmpeg(AJob: TEncodeJob);
+var
+  Sa: TSecurityAttributes;
+  Si: TStartupInfo;
+  Pi: TProcessInformation;
+  InR, InW, OutR, OutW, ErrR, ErrW: THandle;
+  Cmd, Params, OutBuf, ErrBuf: string;
+  Code: DWORD;
+  Proc: THandle;
+begin
+  InR := 0;
+  InW := 0;
+  OutR := 0;
+  OutW := 0;
+  ErrR := 0;
+  ErrW := 0;
+  FillChar(Pi, SizeOf(Pi), 0);
+  FillChar(Sa, SizeOf(Sa), 0);
+  Sa.nLength := SizeOf(Sa);
+  Sa.bInheritHandle := True;
+  if not CreatePipe(InR, InW, @Sa, 0) then
+    Exit;
+  if not CreatePipe(OutR, OutW, @Sa, 0) then
+  begin
+    CloseHandle(InR);
+    CloseHandle(InW);
+    Exit;
+  end;
+  if not CreatePipe(ErrR, ErrW, @Sa, 0) then
+  begin
+    CloseHandle(InR);
+    CloseHandle(InW);
+    CloseHandle(OutR);
+    CloseHandle(OutW);
+    Exit;
+  end;
+  SetHandleInformation(InW, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(OutR, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(ErrR, HANDLE_FLAG_INHERIT, 0);
+  FillChar(Si, SizeOf(Si), 0);
+  Si.cb := SizeOf(Si);
+  Si.dwFlags := STARTF_USESTDHANDLES or STARTF_USESHOWWINDOW;
+  Si.wShowWindow := SW_HIDE;
+  Si.hStdInput := InR;
+  Si.hStdOutput := OutW;
+  Si.hStdError := ErrW;
+  Params := AJob.Params;
+  if Copy(Params, 1, 8) = '-nostdin' then
+    Params := '-nostdin -progress pipe:1' + Copy(Params, 9, MaxInt)
+  else
+    Params := '-progress pipe:1 ' + Params;
+  Cmd := '"' + AJob.Exe + '" ' + Params;
+  UniqueString(Cmd);
+  if not CreateProcess(nil, PChar(Cmd), nil, nil, True, CREATE_NO_WINDOW, nil, nil,
+    Si, Pi) then
+  begin
+    CloseHandle(InR);
+    CloseHandle(InW);
+    CloseHandle(OutR);
+    CloseHandle(OutW);
+    CloseHandle(ErrR);
+    CloseHandle(ErrW);
+    Exit;
+  end;
+  CloseHandle(Pi.hThread);
+  CloseHandle(InR);
+  CloseHandle(InW);
+  CloseHandle(OutW);
+  CloseHandle(ErrW);
+  InR := 0;
+  InW := 0;
+  OutW := 0;
+  ErrW := 0;
+  EncodeLock;
+  try
+    AJob.Proc := Pi.hProcess;
+    if AJob.Cancel <> 0 then
+      TerminateProcess(Pi.hProcess, 1);
+  finally
+    EncodeUnlock;
+  end;
+  OutBuf := '';
+  ErrBuf := '';
+  repeat
+    EncodeDrain(OutR, OutBuf, AJob, False);
+    EncodeDrain(ErrR, ErrBuf, AJob, True);
+    if AJob.Cancel <> 0 then
+    begin
+      EncodeLock;
+      try
+        if AJob.Proc <> 0 then
+          TerminateProcess(AJob.Proc, 1);
+      finally
+        EncodeUnlock;
+      end;
+    end;
+  until WaitForSingleObject(Pi.hProcess, 40) = WAIT_OBJECT_0;
+  EncodeDrain(OutR, OutBuf, AJob, False);
+  EncodeDrain(ErrR, ErrBuf, AJob, True);
+  if OutBuf <> '' then
+    EncodeEatLine(AJob, OutBuf, False);
+  if ErrBuf <> '' then
+    EncodeEatLine(AJob, ErrBuf, True);
+  Code := 1;
+  GetExitCodeProcess(Pi.hProcess, Code);
+  EncodeLock;
+  try
+    Proc := AJob.Proc;
+    AJob.Proc := 0;
+  finally
+    EncodeUnlock;
+  end;
+  if Proc <> 0 then
+    CloseHandle(Proc);
+  CloseHandle(OutR);
+  CloseHandle(ErrR);
+  if AJob.Cancel <> 0 then
+  begin
+    EncodeDropPartial(AJob.Dest);
+    Exit;
+  end;
+  AJob.Ok := (Code = 0) and TFile.Exists(AJob.Dest) and
+    (TFile.GetSize(AJob.Dest) > AJob.MinSize);
+  if AJob.Ok then
+    AJob.Percent := 100;
+end;
+{$ENDIF}
+
+procedure EncodeWorker(AJob: TEncodeJob);
+var
+  Done: TThreadProcedure;
+begin
+  try
+{$IFDEF MSWINDOWS}
+    if AJob.Cancel = 0 then
+    begin
+      EncodeDropPartial(AJob.Dest);
+      if AJob.CopySrc <> '' then
+        EncodeRunCopy(AJob)
+      else
+        EncodeRunFfmpeg(AJob);
+    end;
+{$ELSE}
+    AJob.Error := 'qv.mediawin';
+{$ENDIF}
+  except
+    on E: Exception do
+    begin
+      AJob.Ok := False;
+      AJob.ErrTail := E.Message;
+    end;
+  end;
+  if GEncodeStop then
+    Exit;
+  Done :=
+    procedure
+    begin
+      EncodeHubFinish(AJob);
+    end;
+  TThread.Queue(nil, Done);
+end;
+
+procedure EncodeStart(AJob: TEncodeJob);
+begin
+  TThread.CreateAnonymousThread(
+    procedure
+    begin
+      EncodeWorker(AJob);
+    end).Start;
+end;
+
+procedure EncodeHubPump;
+var
+  I, RunN: Integer;
+  J: TEncodeJob;
+  Start: TList<TEncodeJob>;
+begin
+  if GEncodeStop or (GEncodeJobs = nil) then
+    Exit;
+  Start := TList<TEncodeJob>.Create;
+  try
+    EncodeLock;
+    try
+      RunN := 0;
+      for I := 0 to GEncodeJobs.Count - 1 do
+        if GEncodeJobs[I].Running then
+          Inc(RunN);
+      for I := 0 to GEncodeJobs.Count - 1 do
+      begin
+        if RunN >= 2 then
+          Break;
+        J := GEncodeJobs[I];
+        if J.Started or J.Failed or (J.Cancel <> 0) then
+          Continue;
+        J.Started := True;
+        J.Running := True;
+        Inc(RunN);
+        Start.Add(J);
+      end;
+    finally
+      EncodeUnlock;
+    end;
+    for I := 0 to Start.Count - 1 do
+      EncodeStart(Start[I]);
+  finally
+    Start.Free;
+  end;
+end;
+
+procedure EncodeHubFinish(AJob: TEncodeJob);
+var
+  Name: string;
+  Preview: TFilePreview;
+  Drop: Boolean;
+begin
+  if GEncodeStop or (AJob = nil) then
+    Exit;
+  Name := '';
+  Preview := nil;
+  Drop := False;
+  EncodeLock;
+  try
+    if (GEncodeJobs = nil) or (GEncodeJobs.IndexOf(AJob) < 0) then
+      Exit;
+    AJob.Running := False;
+    AJob.Proc := 0;
+    if AJob.Cancel <> 0 then
+    begin
+      GEncodeJobs.Remove(AJob);
+      Drop := True;
+    end
+    else if AJob.Ok then
+    begin
+      Name := AJob.Name;
+      Preview := AJob.Preview;
+      GEncodeJobs.Remove(AJob);
+      Drop := True;
+    end
+    else
+    begin
+      AJob.Failed := True;
+      if AJob.ErrTail <> '' then
+        AJob.Error := AJob.ErrTail
+      else if AJob.FailKey <> '' then
+        AJob.Error := L(AJob.FailKey)
+      else
+        AJob.Error := L('meta.encodefail');
+    end;
+  finally
+    EncodeUnlock;
+  end;
+  if Name <> '' then
+    EncodeShowToast(Preview, Name);
+  if Drop then
+    AJob.Free;
+  EncodeHubPump;
+end;
+
+procedure EncodeHubAdd(APreview: TFilePreview; const AName, AExe, AParams,
+  ADest, AFailKey, ACopySrc: string; ADurSec: Double; AMinSize: Int64);
+var
+  J: TEncodeJob;
+begin
+  if GEncodeStop or (ADest = '') then
+    Exit;
+  if (ACopySrc = '') and ((AExe = '') or (AParams = '')) then
+    Exit;
+  EncodeEnsure;
+  J := TEncodeJob.Create;
+  J.Name := AName;
+  J.Exe := AExe;
+  J.Params := AParams;
+  J.Dest := ADest;
+  J.FailKey := AFailKey;
+  J.CopySrc := ACopySrc;
+  J.DurSec := ADurSec;
+  J.MinSize := AMinSize;
+  J.Preview := APreview;
+  EncodeLock;
+  try
+    Inc(GEncodeNextId);
+    if GEncodeNextId < 1 then
+      GEncodeNextId := 1;
+    J.Id := GEncodeNextId;
+    GEncodeJobs.Add(J);
+  finally
+    EncodeUnlock;
+  end;
+  EncodeHubPump;
+end;
+
+procedure EncodeHubShutdown;
+var
+  I: Integer;
+begin
+  GEncodeStop := True;
+  if GEncodeJobs = nil then
+    Exit;
+  EncodeLock;
+  try
+    for I := 0 to GEncodeJobs.Count - 1 do
+    begin
+      GEncodeJobs[I].Cancel := 1;
+      if GEncodeJobs[I].Proc <> 0 then
+        TerminateProcess(GEncodeJobs[I].Proc, 1);
+    end;
+  finally
+    EncodeUnlock;
+  end;
+end;
+
+initialization
+
+finalization
+  EncodeHubShutdown;
 
 end.

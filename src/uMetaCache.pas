@@ -11,6 +11,10 @@ interface
 uses
   System.SysUtils, System.Classes, System.Generics.Collections, System.SyncObjs;
 
+const
+  { Файл в архіві більший за це не дістаємо: плитка лишається іконкою, QV не відкриває. }
+  AudioArchiveMaxBytes = Int64(48) * 1024 * 1024;
+
 function FormatMediaClock(ASeconds: Double): string;
 function IsImageMetaExt(const AExt: string): Boolean;
 function IsAudioMetaExt(const AExt: string): Boolean;
@@ -18,7 +22,21 @@ function IsVideoMetaExt(const AExt: string): Boolean;
 function IsMediaMetaExt(const AExt: string): Boolean;
 function ProbeMediaDuration(const APath: string): Double;
 function ProbeVideoFrameSeconds(const APath: string): Double;
-function BuildWavePeaks(const APath: string; ACount: Integer): TArray<Single>;
+{ AMaxSeconds = 0 и AMaxMs = 0 читают файл целиком (полная волна QV).
+  Иначе только начало и не дольше AMaxMs. Пустой массив: не открылся или не успел. }
+function BuildWavePeaks(const APath: string; ACount: Integer;
+  AMaxSeconds: Double = 0; AMaxMs: Cardinal = 0): TArray<Single>;
+
+type
+  TAudioInfo = record
+    Title: string;
+    Artist: string;
+    Bitrate: Integer;
+    Duration: Double;
+    Format: string;
+  end;
+
+function ReadAudioInfo(const APath: string): TAudioInfo;
 function ExportMediaClip(const ASrc, ADst: string; AStart, AEnd: Double;
   AVideo: Boolean; out AError: string): Boolean;
 function ExportVideoFrame(const ASrc, ADst: string; ASeconds: Double;
@@ -33,6 +51,12 @@ function ExportClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
   ACrf: Integer; out AError: string): Boolean; overload;
 function ExportClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
   ACrf: Integer; const AVf: string; out AError: string): Boolean; overload;
+function PlanAudioExport(const ASrc, ADst: string; AStart, AEnd: Double;
+  ABitrate: Integer; out AExe, AParams, ADest, AError: string): Boolean;
+function PlanClipCopy(const ASrc, ADst: string; AStart, AEnd: Double;
+  out AExe, AParams, AError: string): Boolean;
+function PlanClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
+  ACrf: Integer; const AVf: string; out AExe, AParams, AError: string): Boolean;
 function FindFfmpeg: string;
 
 type
@@ -493,6 +517,67 @@ begin
         Result := Lf('meta.dim', [W, H]);
   end;
 end;
+
+function PropStr(Store: IPropertyStore; const Key: TPropertyKey; out S: string): Boolean;
+var
+  Pv: TPropVariant;
+begin
+  Result := False;
+  S := '';
+  FillChar(Pv, SizeOf(Pv), 0);
+  if Failed(Store.GetValue(Key, Pv)) then
+    Exit;
+  try
+    if (Pv.vt = VT_LPWSTR) and (Pv.pwszVal <> nil) then
+      S := Trim(Pv.pwszVal)
+    else if (Pv.vt = VT_BSTR) and (Pv.bstrVal <> nil) then
+      S := Trim(string(Pv.bstrVal))
+    else
+      Exit;
+    Result := S <> '';
+  finally
+    PropVariantClear(Pv);
+  end;
+end;
+
+function ReadAudioInfo(const APath: string): TAudioInfo;
+const
+  PKEY_Title: TPropertyKey = (
+    fmtid: '{F29F85E0-4FF9-1068-AB91-08002B27B3D9}'; pid: 2);
+  PKEY_Music_Artist: TPropertyKey = (
+    fmtid: '{56A3372E-CE9C-11D2-9F0E-006097C686F6}'; pid: 2);
+  PKEY_Audio_EncodingBitrate: TPropertyKey = (
+    fmtid: '{64440490-4C8B-11D1-8B70-080036B11A03}'; pid: 4);
+var
+  Store: IPropertyStore;
+  S: string;
+  Br, Dur: UInt64;
+begin
+  Result := Default(TAudioInfo);
+  if APath = '' then
+    Exit;
+  Result.Title := ChangeFileExt(ExtractFileName(APath), '');
+  Result.Format := UpperCase(Copy(ExtractFileExt(APath), 2, 16));
+  if not TFile.Exists(APath) then
+    Exit;
+  Store := nil;
+  if Failed(SHGetPropertyStoreFromParsingName(PChar(APath), nil, GPS_BESTEFFORT,
+    IPropertyStore, Store)) or (Store = nil) then
+    Exit;
+  if PropStr(Store, PKEY_Title, S) then
+    Result.Title := S;
+  if PropStr(Store, PKEY_Music_Artist, S) then
+    Result.Artist := S;
+  if PropUInt(Store, PKEY_Audio_EncodingBitrate, Br) and (Br > 0) then
+  begin
+    if Br > 10000 then
+      Result.Bitrate := Integer(Br div 1000)
+    else
+      Result.Bitrate := Integer(Br);
+  end;
+  if PropUInt(Store, PKEY_Duration, Dur) and (Dur > 0) then
+    Result.Duration := Dur / 1.0e7;
+end;
 {$ENDIF}
 
 function ReadMetaText(const APath: string): string;
@@ -805,23 +890,26 @@ begin
     A[I] := A[I] / M;
 end;
 
-function BuildWavePeaks(const APath: string; ACount: Integer): TArray<Single>;
+function BuildWavePeaks(const APath: string; ACount: Integer;
+  AMaxSeconds: Double; AMaxMs: Cardinal): TArray<Single>;
 const
   GroupFrames = 64;
 var
   I: Integer;
 {$IFDEF MSWINDOWS}
   B0, B1, B: Integer;
-  NeedCo: Boolean;
+  NeedCo, StopRead: Boolean;
   Reader: IMFSourceReader;
   Sample: IMFSample;
   Buf: IMFMediaBuffer;
   Data: Pointer;
   Bytes, Flags, StreamIdx: DWORD;
   Ts: Int64;
+  Started: Cardinal;
   Rate, Ch, Bits, FrameBytes, Frames, Frame, Gi, GroupCount: Integer;
   Chunks: TArray<Single>;
   ChunkN, ChunkCap: Integer;
+  MaxSamples, SamplesSeen: Int64;
   GroupPeak, SampleAbs: Single;
   P16: PSmallInt;
   P8: PByte;
@@ -860,7 +948,11 @@ begin
   NeedCo := Succeeded(CoInitializeEx(nil, COINIT_MULTITHREADED));
   try
     if not OpenPcmReader(APath, Reader, Rate, Ch, Bits) then
+    begin
+      if AMaxMs > 0 then
+        SetLength(Result, 0);
       Exit;
+    end;
     if Rate < 1000 then
       Rate := 22050;
     if (Ch < 1) or (Ch > 8) then
@@ -875,8 +967,17 @@ begin
     ChunkN := 0;
     GroupPeak := 0;
     GroupCount := 0;
+    Started := GetTickCount;
+    SamplesSeen := 0;
+    MaxSamples := 0;
+    if AMaxSeconds > 0 then
+      MaxSamples := Round(AMaxSeconds * Rate);
     while True do
     begin
+      if (AMaxMs > 0) and (Cardinal(GetTickCount - Started) >= AMaxMs) then
+        Break;
+      if (MaxSamples > 0) and (SamplesSeen >= MaxSamples) then
+        Break;
       Sample := nil;
       Buf := nil;
       if Failed(Reader.ReadSample(MF_SOURCE_READER_FIRST_AUDIO, 0, StreamIdx,
@@ -908,6 +1009,7 @@ begin
           P8 := Data
         else
           P32 := Data;
+        StopRead := False;
         for Frame := 0 to Frames - 1 do
         begin
           SampleAbs := 0;
@@ -942,31 +1044,50 @@ begin
           Inc(GroupCount);
           if GroupCount >= GroupFrames then
             FlushGroup;
+          Inc(SamplesSeen);
+          if (MaxSamples > 0) and (SamplesSeen >= MaxSamples) then
+          begin
+            StopRead := True;
+            Break;
+          end;
+          if (AMaxMs > 0) and ((SamplesSeen and 2047) = 0) and
+             (Cardinal(GetTickCount - Started) >= AMaxMs) then
+          begin
+            StopRead := True;
+            Break;
+          end;
         end;
       finally
         Buf.Unlock;
       end;
       Buf := nil;
       Sample := nil;
+      if StopRead then
+        Break;
     end;
     FlushGroup;
     Reader := nil;
-    if ChunkN > 0 then
-      for I := 0 to ChunkN - 1 do
-      begin
-        B0 := Integer((Int64(I) * ACount) div ChunkN);
-        B1 := Integer((Int64(I + 1) * ACount) div ChunkN);
-        if B1 <= B0 then
-          B1 := B0 + 1;
-        if B0 < 0 then
-          B0 := 0;
-        if B1 > ACount then
-          B1 := ACount;
-        for B := B0 to B1 - 1 do
-          if Chunks[I] > Result[B] then
-            Result[B] := Chunks[I];
-      end;
-    NormalizePeaks(Result);
+    if (ChunkN = 0) and (AMaxMs > 0) then
+      SetLength(Result, 0)
+    else
+    begin
+      if ChunkN > 0 then
+        for I := 0 to ChunkN - 1 do
+        begin
+          B0 := Integer((Int64(I) * ACount) div ChunkN);
+          B1 := Integer((Int64(I + 1) * ACount) div ChunkN);
+          if B1 <= B0 then
+            B1 := B0 + 1;
+          if B0 < 0 then
+            B0 := 0;
+          if B1 > ACount then
+            B1 := ACount;
+          for B := B0 to B1 - 1 do
+            if Chunks[I] > Result[B] then
+              Result[B] := Chunks[I];
+        end;
+      NormalizePeaks(Result);
+    end;
   finally
     if NeedCo then
       CoUninitialize;
@@ -1537,41 +1658,47 @@ begin
     AError := L('meta.framefail');
 end;
 
-function ExportAudioOnly(const ASrc, ADst: string; AStart, AEnd: Double;
-  ABitrate: Integer; out AError: string): Boolean;
+function PlanAudioExport(const ASrc, ADst: string; AStart, AEnd: Double;
+  ABitrate: Integer; out AExe, AParams, ADest, AError: string): Boolean;
 var
-  Exe, Params, Dst, Ext, Codec: string;
-  Dur: Double;
+  Ext, Codec: string;
+  Dur, StartAt, EndAt: Double;
+  Rate: Integer;
 begin
   Result := False;
+  AExe := '';
+  AParams := '';
+  ADest := ADst;
   AError := '';
-  Dst := ADst;
-  if (ASrc = '') or (Dst = '') or not FileExists(ASrc) then
+  if (ASrc = '') or (ADest = '') or not FileExists(ASrc) then
   begin
     AError := L('meta.nofile');
     Exit;
   end;
-  if SameText(ExpandFileName(ASrc), ExpandFileName(Dst)) then
+  if SameText(ExpandFileName(ASrc), ExpandFileName(ADest)) then
   begin
     AError := L('meta.nooverwrite');
     Exit;
   end;
-  Exe := FindFfmpeg;
-  if Exe = '' then
+  AExe := FindFfmpeg;
+  if AExe = '' then
   begin
     AError := L('meta.noff.audio') + sLineBreak + L('meta.noff.near');
     Exit;
   end;
-  if AEnd <= AStart then
-    AEnd := AStart + 0.2;
-  if ABitrate < 64 then
-    ABitrate := 64;
-  if ABitrate > 320 then
-    ABitrate := 320;
-  Dur := Max(0.05, AEnd - AStart);
-  Ext := LowerCase(ExtractFileExt(Dst));
+  StartAt := AStart;
+  EndAt := AEnd;
+  if EndAt <= StartAt then
+    EndAt := StartAt + 0.2;
+  Rate := ABitrate;
+  if Rate < 64 then
+    Rate := 64;
+  if Rate > 320 then
+    Rate := 320;
+  Dur := Max(0.05, EndAt - StartAt);
+  Ext := LowerCase(ExtractFileExt(ADest));
   if Ext = '.mp3' then
-    Codec := Format('-acodec libmp3lame -b:a %dk', [ABitrate])
+    Codec := Format('-acodec libmp3lame -b:a %dk', [Rate])
   else if Ext = '.wav' then
     Codec := '-acodec pcm_s16le'
   else if Ext = '.flac' then
@@ -1579,29 +1706,41 @@ begin
   else
   begin
     if Ext <> '.m4a' then
-      Dst := ChangeFileExt(Dst, '.m4a');
-    Codec := Format('-acodec aac -b:a %dk', [ABitrate]);
+      ADest := ChangeFileExt(ADest, '.m4a');
+    Codec := Format('-acodec aac -b:a %dk', [Rate]);
   end;
-  if FileExists(Dst) then
+  AParams := Format(
+    '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" -t %s -vn %s "%s"',
+    [FfNum(Max(0, StartAt)), ASrc, FfNum(Dur), Codec, ADest]);
+  Result := True;
+end;
+
+function ExportAudioOnly(const ASrc, ADst: string; AStart, AEnd: Double;
+  ABitrate: Integer; out AError: string): Boolean;
+var
+  Exe, Params, Dest: string;
+begin
+  Result := False;
+  if not PlanAudioExport(ASrc, ADst, AStart, AEnd, ABitrate, Exe, Params, Dest, AError) then
+    Exit;
+  if FileExists(Dest) then
   try
-    TFile.Delete(Dst);
+    TFile.Delete(Dest);
   except
   end;
-  Params := Format(
-    '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" -t %s -vn %s "%s"',
-    [FfNum(Max(0, AStart)), ASrc, FfNum(Dur), Codec, Dst]);
-  Result := RunHidden(Exe, Params) and FileExists(Dst) and (TFile.GetSize(Dst) > 32);
+  Result := RunHidden(Exe, Params) and FileExists(Dest) and (TFile.GetSize(Dest) > 32);
   if not Result then
     AError := L('meta.audiofail');
 end;
 
-function ExportClipCopy(const ASrc, ADst: string; AStart, AEnd: Double;
-  out AError: string): Boolean;
+function PlanClipCopy(const ASrc, ADst: string; AStart, AEnd: Double;
+  out AExe, AParams, AError: string): Boolean;
 var
-  Exe, Params: string;
-  Dur: Double;
+  Dur, StartAt, EndAt: Double;
 begin
   Result := False;
+  AExe := '';
+  AParams := '';
   AError := '';
   if (ASrc = '') or (ADst = '') or not FileExists(ASrc) then
   begin
@@ -1613,25 +1752,43 @@ begin
     AError := L('meta.nooverwrite');
     Exit;
   end;
-  Exe := FindFfmpeg;
-  if Exe = '' then
+  AExe := FindFfmpeg;
+  if AExe = '' then
   begin
     AError := L('meta.noff.frag') + sLineBreak + L('meta.noff.near');
     Exit;
   end;
-  if AEnd <= AStart then
-    AEnd := AStart + 0.2;
-  if AStart > 0.05 then
-    Exit(ExportClipEncode(ASrc, ADst, AStart, AEnd, 18, AError));
-  Dur := Max(0.05, AEnd - AStart);
+  StartAt := AStart;
+  EndAt := AEnd;
+  if EndAt <= StartAt then
+    EndAt := StartAt + 0.2;
+  Dur := Max(0.05, EndAt - StartAt);
+  AParams := Format(
+    '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" -t %s -c copy -map 0 -avoid_negative_ts make_zero "%s"',
+    [FfNum(Max(0, StartAt)), ASrc, FfNum(Dur), ADst]);
+  Result := True;
+end;
+
+function ExportClipCopy(const ASrc, ADst: string; AStart, AEnd: Double;
+  out AError: string): Boolean;
+var
+  Exe, Params: string;
+  StartAt, EndAt: Double;
+begin
+  Result := False;
+  StartAt := AStart;
+  EndAt := AEnd;
+  if EndAt <= StartAt then
+    EndAt := StartAt + 0.2;
+  if StartAt > 0.05 then
+    Exit(ExportClipEncode(ASrc, ADst, StartAt, EndAt, 18, AError));
+  if not PlanClipCopy(ASrc, ADst, StartAt, EndAt, Exe, Params, AError) then
+    Exit;
   if FileExists(ADst) then
   try
     TFile.Delete(ADst);
   except
   end;
-  Params := Format(
-    '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" -t %s -c copy -map 0 -avoid_negative_ts make_zero "%s"',
-    [FfNum(Max(0, AStart)), ASrc, FfNum(Dur), ADst]);
   Result := RunHidden(Exe, Params) and FileExists(ADst) and (TFile.GetSize(ADst) > 0);
   if not Result then
     AError := L('meta.copyfail');
@@ -1643,13 +1800,16 @@ begin
   Result := ExportClipEncode(ASrc, ADst, AStart, AEnd, ACrf, '', AError);
 end;
 
-function ExportClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
-  ACrf: Integer; const AVf: string; out AError: string): Boolean;
+function PlanClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
+  ACrf: Integer; const AVf: string; out AExe, AParams, AError: string): Boolean;
 var
-  Exe, Params, Ext, VCodec, Vf: string;
-  Dur: Double;
+  Ext, VCodec, Vf: string;
+  Dur, StartAt, EndAt: Double;
+  Crf: Integer;
 begin
   Result := False;
+  AExe := '';
+  AParams := '';
   AError := '';
   if (ASrc = '') or (ADst = '') or not FileExists(ASrc) then
   begin
@@ -1661,29 +1821,27 @@ begin
     AError := L('meta.nooverwrite');
     Exit;
   end;
-  Exe := FindFfmpeg;
-  if Exe = '' then
+  AExe := FindFfmpeg;
+  if AExe = '' then
   begin
     AError := L('meta.noff.frag') + sLineBreak + L('meta.noff.near');
     Exit;
   end;
-  if AEnd <= AStart then
-    AEnd := AStart + 0.2;
-  if ACrf < 18 then
-    ACrf := 18;
-  if ACrf > 32 then
-    ACrf := 32;
-  Dur := Max(0.05, AEnd - AStart);
+  StartAt := AStart;
+  EndAt := AEnd;
+  if EndAt <= StartAt then
+    EndAt := StartAt + 0.2;
+  Crf := ACrf;
+  if Crf < 18 then
+    Crf := 18;
+  if Crf > 32 then
+    Crf := 32;
+  Dur := Max(0.05, EndAt - StartAt);
   Ext := LowerCase(ExtractFileExt(ADst));
   if Ext = '.webm' then
-    VCodec := Format('-c:v libvpx-vp9 -crf %d -b:v 0 -c:a libopus -b:a 128k', [ACrf])
+    VCodec := Format('-c:v libvpx-vp9 -crf %d -b:v 0 -c:a libopus -b:a 128k', [Crf])
   else
-    VCodec := Format('-c:v libx264 -preset veryfast -crf %d -c:a aac -b:a 192k -movflags +faststart', [ACrf]);
-  if FileExists(ADst) then
-  try
-    TFile.Delete(ADst);
-  except
-  end;
+    VCodec := Format('-c:v libx264 -preset veryfast -crf %d -c:a aac -b:a 192k -movflags +faststart', [Crf]);
   Vf := '';
   if AVf <> '' then
   begin
@@ -1693,9 +1851,25 @@ begin
       Vf := AVf;
     Vf := '-vf "' + Vf + '" ';
   end;
-  Params := Format(
+  AParams := Format(
     '-nostdin -hide_banner -loglevel error -y -ss %s -i "%s" -t %s %s%s "%s"',
-    [FfNum(Max(0, AStart)), ASrc, FfNum(Dur), Vf, VCodec, ADst]);
+    [FfNum(Max(0, StartAt)), ASrc, FfNum(Dur), Vf, VCodec, ADst]);
+  Result := True;
+end;
+
+function ExportClipEncode(const ASrc, ADst: string; AStart, AEnd: Double;
+  ACrf: Integer; const AVf: string; out AError: string): Boolean;
+var
+  Exe, Params: string;
+begin
+  Result := False;
+  if not PlanClipEncode(ASrc, ADst, AStart, AEnd, ACrf, AVf, Exe, Params, AError) then
+    Exit;
+  if FileExists(ADst) then
+  try
+    TFile.Delete(ADst);
+  except
+  end;
   Result := RunHidden(Exe, Params) and FileExists(ADst) and (TFile.GetSize(ADst) > 0);
   if not Result then
     AError := L('meta.encodefail');

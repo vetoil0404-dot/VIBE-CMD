@@ -48,6 +48,8 @@ type
   TCachedThumb = record
     Bitmap: TBitmap;
     Stamp: TThumbStamp;
+    { Пики плитки без обложки. Пусто у обложки и обычных кадров. }
+    Peaks: TArray<Single>;
   end;
 
   TThumbJob = record
@@ -88,6 +90,8 @@ type
     FWorkersEnabled: Boolean;
     FMaxItems: Integer;
     FGeneration: Integer;
+    { Акцент столбцов волны. 0 пока тема не пришла. }
+    FWaveAccent: TAlphaColor;
     { Кнопка «Оновити»: пізній декод не повертає кадр і FNoThumb у скинуту папку. }
     FThumbEpoch: Integer;
     FEpochAt: Integer;
@@ -126,6 +130,8 @@ type
     destructor Destroy; override;
 
     function TryGet(const APath: string; out ABitmap: FMX.Graphics.TBitmap): Boolean;
+    { Піки хвилі плитки. Порожньо у обкладинки. Файл не читається. }
+    function TryGetPeaks(const APath: string; out APeaks: TArray<Single>): Boolean;
     { Слот панели: видимые плитки сверху вниз. Общая очередь — объединение слотов.
       Видимые, которые ушли с экрана в той же локальной папке, остаются ниже.
       Прогрев снимается. Сеть вне слота не остаётся. Уже запущенный поток не останавливается. }
@@ -144,6 +150,8 @@ type
     function HasWork: Boolean;
     function PendingCount: Integer;
     function Generation: Integer;
+    { Перекрасить волны плиток из сохранённых пиков. Файл не читается. }
+    procedure RecolorWaves(AAccent: TAlphaColor);
     procedure Invalidate(const APath: string);
     procedure InvalidateFolder(const AFolder: string);
     { Кадр зі старого шляху на новий, якщо тип той самий.
@@ -168,7 +176,7 @@ implementation
 
 uses
   System.Zip, uVecPreview, uDxfPreview, uHtmlThumb, uArchiveEngine, uImageSniff,
-  uMeshPreview, uHdrPreview;
+  uMeshPreview, uHdrPreview, uMetaCache, uThemeManager;
 
 const
   ThumbSniffMaxBytes = Int64(50) * 1024 * 1024;
@@ -396,6 +404,9 @@ begin
     if AIsDir then
       Exit;
     Ext := ThumbExtOf(APath, ANameHint);
+    { Аудіо в архіві йде в чергу прев’ю. Мережевий архів не чіпати. }
+    if IsAudioMetaExt(Ext) then
+      Exit(not IsRemotePath(APath));
     Result := IsRasterThumbExt(Ext) or IsHdrExt(Ext) or IsMetaThumbExt(Ext) or
       IsCdrThumbExt(Ext) or
       (Ext = '.cur') or (Ext = '.dxf') or
@@ -456,6 +467,9 @@ begin
      (Ext = '.lnk') or (Ext = '.ico') or (Ext = '.sys') or
      (Ext = '.url') then
     Exit;
+  { Локальное аудио без shell-обработчика всё равно ставится в очередь: волна. }
+  if IsAudioMetaExt(Ext) and not IsRemotePath(APath) then
+    Exit(True);
   {$IFDEF MSWINDOWS}
   Result := ExtHasShellThumbnail(Ext);
   {$ENDIF}
@@ -2566,6 +2580,53 @@ begin
   end;
 end;
 
+function RenderWaveThumb(const APeaks: TArray<Single>; ASize: Integer;
+  AAccent: TAlphaColor): TBitmap;
+var
+  N, I: Integer;
+  Slot, Gap, BarW, X, H, MaxH, Y: Single;
+  R: TRectF;
+begin
+  Result := nil;
+  if (ASize < 8) or (Length(APeaks) < 8) or (AAccent = 0) then
+    Exit;
+  Result := TBitmap.Create;
+  try
+    Result.SetSize(ASize, ASize);
+    if not Result.Canvas.BeginScene then
+    begin
+      FreeAndNil(Result);
+      Exit;
+    end;
+    try
+      Result.Canvas.Clear(TAlphaColors.Null);
+      Result.Canvas.Fill.Kind := TBrushKind.Solid;
+      Result.Canvas.Fill.Color := AAccent;
+      N := Length(APeaks);
+      Slot := ASize / N;
+      Gap := Slot * 0.28;
+      BarW := Slot - Gap;
+      if BarW < 1 then
+        BarW := 1;
+      MaxH := ASize * 0.72;
+      for I := 0 to N - 1 do
+      begin
+        H := APeaks[I] * MaxH;
+        if H < 2 then
+          H := 2;
+        X := I * Slot + Gap * 0.5;
+        Y := (ASize - H) * 0.5;
+        R := TRectF.Create(X, Y, X + BarW, Y + H);
+        Result.Canvas.FillRect(R, 1);
+      end;
+    finally
+      Result.Canvas.EndScene;
+    end;
+  except
+    FreeAndNil(Result);
+  end;
+end;
+
 { TThumbCache }
 
 constructor TThumbCache.Create;
@@ -2661,6 +2722,53 @@ end;
 function TThumbCache.Generation: Integer;
 begin
   Result := FGeneration;
+end;
+
+procedure TThumbCache.RecolorWaves(AAccent: TAlphaColor);
+var
+  Keys: TArray<string>;
+  Key: string;
+  Item: TCachedThumb;
+  Fresh: TBitmap;
+  Changed: Boolean;
+  Side: Integer;
+begin
+  if AAccent = 0 then
+    AAccent := GetSystemAccentColor;
+  if AAccent = FWaveAccent then
+    Exit;
+  FWaveAccent := AAccent;
+  if FShuttingDown or (FCache = nil) then
+    Exit;
+  Changed := False;
+  FLock.Enter;
+  try
+    Keys := FCache.Keys.ToArray;
+    for Key in Keys do
+    begin
+      if not FCache.TryGetValue(Key, Item) then
+        Continue;
+      if (Length(Item.Peaks) < 8) or (Item.Bitmap = nil) then
+        Continue;
+      Side := Item.Bitmap.Width;
+      if Side < 8 then
+        Side := 256;
+      Fresh := RenderWaveThumb(Item.Peaks, Side, AAccent);
+      if Fresh = nil then
+        Continue;
+      try
+        Item.Bitmap.Assign(Fresh);
+      finally
+        Fresh.Free;
+      end;
+      FCache.AddOrSetValue(Key, Item);
+      Changed := True;
+    end;
+    if Changed then
+      Inc(FGeneration);
+  finally
+    FLock.Leave;
+  end;
 end;
 
 procedure TThumbCache.RemoveCachedLocked(const APath: string);
@@ -3322,6 +3430,27 @@ begin
       Exit(False);
     ABitmap := Item.Bitmap;
     Result := Assigned(ABitmap);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TThumbCache.TryGetPeaks(const APath: string; out APeaks: TArray<Single>): Boolean;
+var
+  Item: TCachedThumb;
+begin
+  SetLength(APeaks, 0);
+  Result := False;
+  if FShuttingDown or (APath = '') or (FCache = nil) then
+    Exit;
+  FLock.Enter;
+  try
+    if not FCache.TryGetValue(APath, Item) then
+      Exit(False);
+    if Length(Item.Peaks) < 8 then
+      Exit(False);
+    APeaks := Item.Peaks;
+    Result := True;
   finally
     FLock.Leave;
   end;
@@ -4242,6 +4371,120 @@ begin
   end;
 end;
 
+function ArchiveCoverRank(const AName: string): Integer;
+var
+  N: string;
+begin
+  N := LowerCase(AName);
+  if MatchText(N, ['folder.jpg', 'folder.jpeg', 'folder.png']) then
+    Exit(1);
+  if MatchText(N, ['cover.jpg', 'cover.jpeg', 'cover.png']) then
+    Exit(2);
+  if MatchText(N, ['album.jpg', 'album.jpeg', 'album.png',
+    'albumart.jpg', 'albumart.jpeg', 'albumart.png']) then
+    Exit(3);
+  if MatchText(N, ['front.jpg', 'front.jpeg', 'front.png']) then
+    Exit(4);
+  Result := 0;
+end;
+
+{ Обкладинка в тій самій теці архіву, що й трек. Як folder.jpg поруч у папці. }
+function FindArchiveSiblingCover(const AAudioPath: string;
+  out ACoverPath: string): Boolean;
+const
+  CoverMax = Int64(16) * 1024 * 1024;
+var
+  Arc, Inner, Norm, Parent, ParentPath, BestName: string;
+  Slash, I, Rank, Best: Integer;
+  Kids: TArray<TArcChild>;
+begin
+  Result := False;
+  ACoverPath := '';
+  if not SplitArchivePath(AAudioPath, Arc, Inner) or (Inner = '') then
+    Exit;
+  if IsRemotePath(AAudioPath) or IsRemotePath(Arc) then
+    Exit;
+  Norm := ArcNorm(Inner);
+  Slash := LastDelimiter('/', Norm);
+  if Slash > 0 then
+  begin
+    Parent := Copy(Norm, 1, Slash - 1);
+    ParentPath := Arc + '\' + StringReplace(Parent, '/', '\', [rfReplaceAll]);
+  end
+  else
+  begin
+    Parent := '';
+    ParentPath := Arc;
+  end;
+  if not ListArchiveChildren(ParentPath, Kids) then
+    Exit;
+  Best := 0;
+  BestName := '';
+  for I := 0 to High(Kids) do
+  begin
+    if Kids[I].IsDir or Kids[I].Encrypted then
+      Continue;
+    if (Kids[I].Size <= 0) or (Kids[I].Size > CoverMax) then
+      Continue;
+    Rank := ArchiveCoverRank(Kids[I].Name);
+    if (Rank > 0) and ((Best = 0) or (Rank < Best)) then
+    begin
+      Best := Rank;
+      BestName := Kids[I].Name;
+    end;
+  end;
+  if BestName = '' then
+    Exit;
+  if Parent = '' then
+    ACoverPath := Arc + '\' + BestName
+  else
+    ACoverPath := ParentPath + '\' + BestName;
+  Result := True;
+end;
+
+function ArchiveAudioWithinLimit(const APath: string): Boolean;
+var
+  Sz: Int64;
+  When: TDateTime;
+  Enc: Boolean;
+begin
+  Result := False;
+  if (APath = '') or IsRemotePath(APath) then
+    Exit;
+  Sz := 0;
+  Enc := True;
+  if not ArchiveEntryInfo(APath, Sz, When, Enc) then
+    Exit;
+  Result := (not Enc) and (Sz > 0) and (Sz <= AudioArchiveMaxBytes);
+end;
+
+function ExtractOwnedArchiveFile(const APath: string; out ATemp: string): Boolean;
+var
+  Leaf: string;
+begin
+  ATemp := '';
+  Result := False;
+  if (APath = '') or IsRemotePath(APath) then
+    Exit;
+  Leaf := ExtractFileName(StringReplace(APath, '/', '\', [rfReplaceAll]));
+  if Leaf = '' then
+    Exit;
+  ATemp := UniqueTempPath(Leaf);
+  try
+    Result := ExtractArchiveItemToFile(APath, ATemp) and TFile.Exists(ATemp);
+  except
+    Result := False;
+  end;
+  if Result then
+    Exit;
+  try
+    if (ATemp <> '') and TFile.Exists(ATemp) then
+      TFile.Delete(ATemp);
+  except
+  end;
+  ATemp := '';
+end;
+
 procedure TThumbCache.StartJob(const AJob: TThumbJob; AHtmlLane: Boolean);
 var
   Path, NameHint: string;
@@ -4273,16 +4516,18 @@ begin
       RawW, RawH, RenderSize: Integer;
       NeedCom: Boolean;
       Unk: IUnknown;
-      Local, Ext, ReadPath, OwnTemp, ArcName, InnerName: string;
+      Local, Ext, ReadPath, OwnTemp, ArcName, InnerName, CoverPath: string;
       SkipFallback, ArcEnc: Boolean;
       HtmlKind: THtmlThumbKind;
       ArcBytes, MeshCap: Int64;
       ArcWhen: TDateTime;
       NativeTried, SniffSoft, SkipShell, HugeTiff: Boolean;
       SniffKind: TSniffRender;
+      WavePeaks: TArray<Single>;
     begin
       Bmp := nil;
       Success := False;
+      SetLength(WavePeaks, 0);
       NativeTried := False;
       SniffSoft := False;
       SkipShell := False;
@@ -4319,22 +4564,26 @@ begin
             begin
               SkipFallback := True;
               ReadPath := '';
-              ArcBytes := 0;
-              ArcEnc := False;
-              MeshCap := 48 * 1024 * 1024;
-              if IsMeshExt(Ext) or (Ext = '.dxf') then
-                MeshCap := 64 * 1024 * 1024
-              else if IsHdrExt(Ext) then
-                MeshCap := 128 * 1024 * 1024;
-              if ArchiveEntryInfo(Path, ArcBytes, ArcWhen, ArcEnc) and
-                 (not ArcEnc) and (ArcBytes <= MeshCap) then
+              { Аудіо дістає ExtractArchiveItemToFile у своєму блоці нижче. }
+              if not IsAudioMetaExt(Ext) then
               begin
-                Local := '';
-                if MaterializeFile(Path, Local) and (Local <> '') and
-                   TFile.Exists(Local) and not SameText(Local, Path) then
+                ArcBytes := 0;
+                ArcEnc := False;
+                MeshCap := 48 * 1024 * 1024;
+                if IsMeshExt(Ext) or (Ext = '.dxf') then
+                  MeshCap := 64 * 1024 * 1024
+                else if IsHdrExt(Ext) then
+                  MeshCap := 128 * 1024 * 1024;
+                if ArchiveEntryInfo(Path, ArcBytes, ArcWhen, ArcEnc) and
+                   (not ArcEnc) and (ArcBytes <= MeshCap) then
                 begin
-                  ReadPath := Local;
-                  OwnTemp := Local;
+                  Local := '';
+                  if MaterializeFile(Path, Local) and (Local <> '') and
+                     TFile.Exists(Local) and not SameText(Local, Path) then
+                  begin
+                    ReadPath := Local;
+                    OwnTemp := Local;
+                  end;
                 end;
               end;
             end;
@@ -4575,6 +4824,84 @@ begin
             else if SkipShell then
               SkipFallback := True;
 
+            { Локальне аудіо: обкладинка або коротка хвиля. Чужий значок у кеш не класти.
+              Архів: дістати через ExtractArchiveItemToFile. Обкладинка поруч замість хвилі. }
+            if (not Success) and (Bmp = nil) and (Length(Raw) = 0) and
+               IsAudioMetaExt(Ext) and
+               (not IsRemotePath(Path)) and (not TDirectory.Exists(Path)) then
+            begin
+              SkipFallback := True;
+              if SplitArchivePath(Path, ArcName, InnerName) and (InnerName <> '') then
+              begin
+                CoverPath := '';
+                if FindArchiveSiblingCover(Path, CoverPath) and
+                   ExtractOwnedArchiveFile(CoverPath, OwnTemp) then
+                begin
+                  ReadPath := OwnTemp;
+                  try
+                    Success := RenderRasterThumbRaw(ReadPath, RenderSize, RenderSize,
+                      Raw, RawW, RawH);
+                  except
+                    Success := False;
+                  end;
+                  if (not Success) or (Length(Raw) = 0) or (RawW < 1) or (RawH < 1) then
+                  begin
+                    Success := False;
+                    SetLength(Raw, 0);
+                    RawW := 0;
+                    RawH := 0;
+                    if OwnTemp <> '' then
+                    try
+                      TFile.Delete(OwnTemp);
+                    except
+                    end;
+                    OwnTemp := '';
+                    ReadPath := '';
+                  end;
+                end;
+                if not Success then
+                begin
+                  if OwnTemp <> '' then
+                    ReadPath := OwnTemp
+                  else if not ArchiveAudioWithinLimit(Path) then
+                    ReadPath := ''
+                  else if ExtractOwnedArchiveFile(Path, OwnTemp) then
+                    ReadPath := OwnTemp
+                  else
+                    ReadPath := '';
+                end;
+              end;
+              if (ReadPath <> '') and (not Success) then
+              begin
+{$IFDEF MSWINDOWS}
+                try
+                  Success := GetFileThumbnailOnly(ReadPath, RenderSize, Raw, RawW, RawH);
+                except
+                  Success := False;
+                  SetLength(Raw, 0);
+                  RawW := 0;
+                  RawH := 0;
+                end;
+                if Success and ((Length(Raw) = 0) or (RawW < 1) or (RawH < 1)) then
+                  Success := False;
+                if not Success then
+                begin
+                  SetLength(Raw, 0);
+                  RawW := 0;
+                  RawH := 0;
+                  try
+                    WavePeaks := BuildWavePeaks(ReadPath, 48, 9, 1000);
+                  except
+                    SetLength(WavePeaks, 0);
+                  end;
+                  Success := Length(WavePeaks) >= 8;
+                  if not Success then
+                    SetLength(WavePeaks, 0);
+                end;
+{$ENDIF}
+              end;
+            end;
+
 {$IFDEF MSWINDOWS}
             if not SkipFallback and not Success then
             begin
@@ -4615,6 +4942,7 @@ begin
           Success := False;
           FreeAndNil(Bmp);
           SetLength(Raw, 0);
+          SetLength(WavePeaks, 0);
         end;
 
         if OwnTemp <> '' then
@@ -4638,6 +4966,7 @@ begin
             UiBmp: TBitmap;
             NotifyBmp: TBitmap;
             StorePath: string;
+            Accent: TAlphaColor;
           begin
             UiBmp := nil;
             NotifyBmp := nil;
@@ -4647,6 +4976,19 @@ begin
               begin
                 Bmp.Free;
                 Exit;
+              end;
+
+              if Success and (Length(WavePeaks) >= 8) then
+              begin
+                Accent := FWaveAccent;
+                if Accent = 0 then
+                  Accent := GetSystemAccentColor;
+                UiBmp := RenderWaveThumb(WavePeaks, RenderSize, Accent);
+                Success := Assigned(UiBmp) and (UiBmp.Width > 0);
+                if not Success then
+                  SetLength(WavePeaks, 0);
+                FreeAndNil(Bmp);
+                SetLength(Raw, 0);
               end;
 
               if Success and (Length(Raw) > 0) and (RawW > 0) then
@@ -4694,6 +5036,10 @@ begin
                       RemoveCachedLocked(Path);
                     Stored.Bitmap := UiBmp;
                     Stored.Stamp := Stamp;
+                    if Length(WavePeaks) >= 8 then
+                      Stored.Peaks := WavePeaks
+                    else
+                      SetLength(Stored.Peaks, 0);
                     FCache.AddOrSetValue(StorePath, Stored);
                     FNoThumb.Remove(StorePath);
                     FNoThumb.Remove(Path);

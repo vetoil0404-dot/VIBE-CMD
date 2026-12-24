@@ -265,7 +265,7 @@ var
   Info: PVSFixedFileInfo;
   Len: UINT;
 begin
-  Result := '1.0.4';
+  Result := '1.0.6';
   Sz := GetFileVersionInfoSize(PChar(ParamStr(0)), Dummy);
   if Sz = 0 then
     Exit;
