@@ -1,119 +1,182 @@
 # V!BE CMD
 
 ### SEE BEYOND FILE NAMES.
-*A visual workspace for your files.*
+* A visual workspace for your files.*
 
-**Also: [Українською](https://github.com/vetoil0404-dot/VIBE-CMD/blob/main/README.ua.md)**
+**Also:** [Українською](https://github.com/vetoil0404-dot/VIBE-CMD/blob/main/README.ua.md)
 
-**V!BE CMD** is a visual workspace for Windows built around a simple idea: files are more than names and icons. A folder should help you recognize what is inside — at a glance.
+**V!BE CMD** is a modern dual-pane file manager for Windows, built around the idea of visual interaction with files.
 
-V!BE CMD combines a dual-pane file manager with visual tiles, a personal Dock, and **Quick View** tools for exploring different kinds of content without constantly switching to other applications.
+Here, folders are more than lists of names. Thumbnails let you see what's inside at a glance, while the built-in **Quick View** lets you explore images, 3D models, videos, audio, and documents right in your workspace.
 
-**Less searching by file name. More seeing what’s inside.**
+A personal Dock, visual tiles, and a **Fluent Design**-inspired interface combine the familiar efficiency of a dual-pane manager with a new way to interact with files.
 
+**Less searching by filename. More focus on what's inside.**
+
+<!-- SCREENSHOT 01 — main interface: two panes, Dock, tabs, and tile view.
+     Path: docs/screenshots/01-main-interface.png -->
 ![V!BE CMD — main interface](docs/screenshots/01-main-interface.png)
 
 ---
 
-## A workspace that feels like yours
+## A workspace you can make your own
 
 ### Dock — your personal command center
 
-![V!BE CMD — Dock](docs/screenshots/02-dock.png)
+<!-- SCREENSHOT 02 — close-up of the Dock, with icons and labels clearly visible.
+     Path: docs/screenshots/02-dock.png -->
 
-Keep frequently used folders, applications, shortcuts, and tools close at hand.
+Folders, applications, projects, and tools — everything you need most, always within reach.
 
-The Dock is a customizable quick-access area that becomes part of your workspace. Use your own icons and visual labels to make important destinations easy to recognize.
+The Dock in V!BE CMD is a customizable quick-access panel that becomes part of your workspace.
 
-### Visual tiles — see your files
+- Pin frequently used folders, applications, shortcuts, and system items.
+- Assign your own images and logos.
+- Use color labels and letter markers to organize projects and working directories.
 
-![V!BE CMD — visual tiles](docs/screenshots/03-visual-tiles.png)
+More than a shortcut bar — it's your personal command center.
 
-Why rely on file names alone when you can recognize content visually?
+### Tiles that show what's inside
 
-V!BE CMD's tile view puts previews and thumbnails front and center. Mixed folders become easier to scan when images, media, and other supported files are represented visually.
+<!-- SCREENSHOT 03 — a folder in tile view, showing different file types and expressive thumbnails.
+     Path: docs/screenshots/03-visual-tiles.png -->
+
+Why read a filename when you can see what's inside?
+
+In tile view, V!BE CMD focuses on the visual presentation of file contents. Thumbnails of images, documents, and other supported formats help you recognize items and find what you need at a glance.
+
+Work with the visual content of your folders, not a wall of generic icons.
 
 ---
 
-## Quick View — explore content without leaving your workspace
+## Quick View — a whole studio inside your file manager
 
-Quick View is one of the defining ideas behind V!BE CMD. Select a file and explore its content in the file manager instead of immediately opening a separate application.
+<!-- SCREENSHOT 04 — a 3D model in Quick View. One of the key README screenshots.
+     Path: docs/screenshots/04-quickview-3d.png -->
 
-### 3D — models in the file manager
+**Quick View (QV)** is one of V!BE CMD's key features.
 
-![3D model in Quick View](docs/screenshots/04-quickview-3d.png)
+Select a file and, instead of launching a separate application, you can explore its contents right in your workspace. Different content types have specialized viewers and tools.
 
-Explore 3D content directly in Quick View. The interface brings a model into view so you can inspect it while staying in your current workspace.
+### 3D — models right in the panel
+
+<!-- SCREENSHOT 05 — a detailed 3D model and, if possible, technical information.
+     Path: docs/screenshots/05-quickview-3d-details.png -->
+
+View 3D objects without launching a 3D editor.
+
+Supported formats: **STL, OBJ, PLY, GLTF, GLB, 3MF, and BLEND**. Alongside the visual preview, technical model information is available, including vertex count, triangle count, and file size.
+
+Especially useful when working with 3D asset libraries, 3D-printing models, and graphics projects.
 
 ### Audio — sound you can see
 
-![Audio waveform in Quick View](docs/screenshots/05-quickview-audio.png)
+<!-- SCREENSHOT 06 — waveform with orange selection and a timeline.
+     Path: docs/screenshots/06-quickview-audio.png -->
 
-Audio files are presented with a waveform, making the content easier to navigate visually. The Quick View audio interface includes playback controls and a timeline for moving through the recording.
+Quick View turns an audio file into a clear waveform display.
 
-### Images — a closer look
+- Play audio and seek through it.
+- Pause and control playback.
+- Select a specific section.
+- Save the selected audio segment.
+- View the format, bitrate, and duration.
 
-![Image preview in Quick View](docs/screenshots/06-quickview-images.png)
+### Video — more than playback
 
-Open an image preview directly in the workspace. Quick View keeps visual content close to the folders and files you are organizing.
+<!-- SCREENSHOT 07 — video player showing a frame and playback controls.
+     Path: docs/screenshots/07-quickview-video.png -->
 
----
+Watch videos directly in the file manager.
 
-## Fluent Design and visual themes
+Built-in tools let you save clips, extract still frames, crop the image, rotate it, and flip it.
 
-![V!BE CMD — dark and blue interface](docs/screenshots/07-dark-blue-theme.png)
+### Images — graphics without extra applications
 
-![V!BE CMD — light interface](docs/screenshots/08-light-theme.png)
+<!-- SCREENSHOT 08 — an HDR or other striking image with editing tools.
+     Path: docs/screenshots/08-quickview-images.png -->
 
-V!BE CMD is designed as a cohesive visual environment, not just a collection of file-operation commands.
+From everyday images to professional graphics and HDR.
 
-The interface is built with **Delphi FireMonkey** and uses **Skia** for 2D graphics. Its visual language takes inspiration from Fluent Design, with attention to themes, surfaces, and a consistent look across the workspace.
+Quick View supports viewing a range of image formats and basic image editing: cropping, rotation, and flipping.
 
----
+### Documents & Data
 
-## Flexible ways to work
+<!-- SCREENSHOT 09 — a PDF and a spreadsheet; a composite screenshot can be used.
+     Path: docs/screenshots/09-quickview-documents.png -->
 
-V!BE CMD is designed to accommodate different working habits.
-
-### File selection
-
-- **Windows Explorer** — a familiar selection model.
-- **Classic** — a traditional selection approach for users who prefer a classic dual-pane workflow.
-
-### File operations
-
-- **Windows Explorer** — use the standard Windows file-operation experience.
-- **V!BE** — use the application's own file-operation workflow.
-- **Silent** — keep routine operations as unobtrusive as possible.
+PDFs, documents, spreadsheets, and text files can be viewed directly in the application. Quickly inspect a document, check a spreadsheet, read text, or browse source code.
 
 ---
 
-## Everyday file-management tools
+## Fluent Design. An interface you'll enjoy working in
 
-Alongside its visual features, V!BE CMD brings together the tools expected from a desktop file manager:
+<!-- SCREENSHOT 10 — the most visually appealing overall interface view or the light theme.
+     Path: docs/screenshots/10-fluent-design.png -->
 
-- Dual-pane browsing and tabs.
-- File and folder operations.
-- Archive browsing.
-- Network locations.
-- File search.
-- Batch renaming.
-- Drag & Drop and clipboard workflows.
+V!BE CMD is about more than functionality — it also pays attention to the visual experience.
+
+The interface is built with **Delphi FireMonkey** and custom visual components.
+
+- Modern Fluent Design styling.
+- Dark and light themes.
+- Mica and Acrylic effects.
+- A consistent visual system across panels, the Dock, and tools.
+- Flexible appearance and behavior settings.
+
+Every interface element is part of one cohesive workspace.
+
+---
+
+## Flexibility in the details
+
+V!BE CMD doesn't force you into a single way of working. Customize the file manager's behavior to suit your habits.
+
+### Two file selection modes
+
+- **Windows Explorer** — the familiar selection model using Ctrl, Shift, and mouse-drag selection.
+- **Classic** — the traditional selection method familiar to users of dual-pane file managers.
+
+### Three file operation modes
+
+- **Windows Explorer** — uses the standard Windows system mechanism.
+- **V!BE** — a custom engine with an operation queue, progress display, pause, resume, and cancel controls.
+- **Silent** — performs operations with minimal extra windows and user interaction.
+
+Two selection approaches and three ways to handle operations — choose what best fits your workflow.
+
+---
+
+## Everyday tools
+
+Behind the visual experience is a full set of file-management tools:
+
+- **Two independent panels and tabs** — work with several directories at once.
+- **Background operations** — copy, move, and delete files while monitoring progress.
+- **Archives** — browse ZIP, TAR, GZ, TGZ, 7Z, RAR, CAB, and ISO contents like regular folders.
+- **Network locations** — support for SMB, FTP, and WebDAV.
+- **Advanced search** — find files using specified criteria.
+- **Batch renaming** — rename groups of files with a preview of the result.
+- **Drag & Drop and clipboard** — exchange files and content with other applications.
 
 ---
 
 ## Technologies
 
-- **[Delphi](https://www.embarcadero.com/products/delphi)** — development environment and programming language.
-- **[FireMonkey (FMX)](https://www.embarcadero.com/products/rad-studio/fmx)** — UI framework.
-- **[Skia](https://github.com/google/skia)** — 2D graphics library.
-- **[PDFium](https://pdfium.googlesource.com/pdfium/)** — PDF rendering technology.
-- **[FFmpeg](https://github.com/FFmpeg/FFmpeg)** — multimedia technology for audio and video.
+V!BE CMD is built with Delphi and modern graphics and multimedia technologies, complemented by custom software modules.
+
+- **[Delphi](https://www.embarcadero.com/products/delphi)** — programming language and development environment.
+- **[FireMonkey (FMX)](https://www.embarcadero.com/products/rad-studio/fmx)** — UI framework used to build the interface.
+- **[Skia](https://github.com/google/skia)** — graphics library for 2D rendering.
+- **[PDFium](https://pdfium.googlesource.com/pdfium/)** — PDF rendering engine.
+- **[FFmpeg](https://github.com/FFmpeg/FFmpeg)** — multimedia libraries and tools for working with audio and video.
+
+In addition to third-party libraries, V!BE CMD includes custom modules for the file model, Quick View, archive engine, network file system, and caching.
 
 ---
 
 ## V!BE CMD — SEE BEYOND FILE NAMES.
 
-Not just opening a folder, finding a file, and launching another application.
+It's not just about opening a folder, finding a file, and launching an application.
 
-Open a folder. See what's inside. Explore your content. Keep working — all in one visual workspace.
+Open a folder. See what's inside. Explore it. Listen. Watch. Evaluate. And keep working without leaving your workspace.
